@@ -1,4 +1,4 @@
-use crate::encoding::read::{Error, Read};
+use crate::encoding::read::{Error, MalformedKind, Read};
 use crate::encoding::write::Write;
 use serde::de::Visitor;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -10,6 +10,18 @@ use std::sync::Arc;
 
 pub const F64_MAX_SAFE_INTEGER: f64 = (i64::pow(2, 53) - 1) as f64;
 pub const F64_MIN_SAFE_INTEGER: f64 = -F64_MAX_SAFE_INTEGER;
+
+/// How deep arrays and maps may nest in an [`Any`] read from bytes ([`Any::decode`], which
+/// every update decoder reads values through) or from JSON ([`Any::from_json`]). Each array or
+/// map is one level, so 256 arrays nested in each other decode and 257 do not.
+///
+/// Decoding, encoding, comparing and dropping an `Any` all recurse once per level, and each
+/// level costs two bytes on the wire, so without a limit a peer's update of about 1.2 KB
+/// overflowed a 1 MiB stack in a debug build. Deeper input is a decode error
+/// ([`MalformedKind::NestingTooDeep`](crate::encoding::read::MalformedKind::NestingTooDeep)),
+/// like any other malformed update. Encoding is unchanged: a value built in memory may nest
+/// deeper and still encodes, but no decoder in this crate reads it back.
+pub const MAX_NESTING_DEPTH: usize = 256;
 
 /// Any is an enum with a potentially associated value that is used to represent JSON values
 /// and supports efficient encoding of those values.
@@ -36,7 +48,14 @@ impl Any {
         T::try_from(self)
     }
 
+    /// Decode one value. Arrays and maps nested more than [`MAX_NESTING_DEPTH`] deep are
+    /// rejected with [`MalformedKind::NestingTooDeep`].
     pub fn decode<R: Read>(decoder: &mut R) -> Result<Self, Error> {
+        Self::decode_nested(decoder, MAX_NESTING_DEPTH)
+    }
+
+    /// [`Any::decode`], with `levels` more arrays or maps allowed to open.
+    fn decode_nested<R: Read>(decoder: &mut R, levels: usize) -> Result<Self, Error> {
         Ok(match decoder.read_u8()? {
             // CASE 127: undefined
             127 => Any::Undefined,
@@ -61,6 +80,7 @@ impl Any {
             }
             // CASE 118: Map<string,Any>
             118 => {
+                let levels = Self::open_level(levels)?;
                 let len: usize = decoder.read_var()?;
                 // `len` is attacker-controlled; a fallible reservation avoids an allocation bomb
                 // (see `Update::decode`'s `try_reserve`).
@@ -68,19 +88,20 @@ impl Any {
                 map.try_reserve(len)?;
                 for _ in 0..len {
                     let key = decoder.read_string()?;
-                    map.insert(key.to_owned(), Any::decode(decoder)?);
+                    map.insert(key.to_owned(), Any::decode_nested(decoder, levels)?);
                 }
                 Any::Map(Arc::new(map))
             }
             // CASE 117: Array<Any>
             117 => {
+                let levels = Self::open_level(levels)?;
                 let len: usize = decoder.read_var()?;
                 // `len` is attacker-controlled; a fallible reservation avoids an allocation bomb
                 // (see `Update::decode`'s `try_reserve`).
                 let mut arr = Vec::new();
                 arr.try_reserve(len)?;
                 for _ in 0..len {
-                    arr.push(Any::decode(decoder)?);
+                    arr.push(Any::decode_nested(decoder, levels)?);
                 }
                 Any::Array(Arc::from(arr))
             }
@@ -88,6 +109,13 @@ impl Any {
             116 => Any::Buffer(Arc::from(decoder.read_buf()?)),
             _ => return Err(Error::UnexpectedValue),
         })
+    }
+
+    /// Open one more array or map: the levels left inside it, or an error when none were left.
+    fn open_level(levels: usize) -> Result<usize, Error> {
+        levels
+            .checked_sub(1)
+            .ok_or(Error::Malformed(MalformedKind::NestingTooDeep))
     }
 
     // Encode data with efficient binary format.
@@ -201,7 +229,14 @@ impl Any {
         }
     }
 
+    /// Parse JSON. Arrays and objects nested more than [`MAX_NESTING_DEPTH`] deep are rejected
+    /// with [`MalformedKind::NestingTooDeep`] before parsing, whatever recursion limit
+    /// `serde_json` was built with: its own stops at 128 levels (an [`Error::InvalidJSON`]),
+    /// unless its `unbounded_depth` feature, which any crate in a build can turn on, removes it.
     pub fn from_json(src: &str) -> Result<Self, Error> {
+        if json_nesting_depth(src) > MAX_NESTING_DEPTH {
+            return Err(Error::Malformed(MalformedKind::NestingTooDeep));
+        }
         Ok(serde_json::from_str(src)?)
     }
 
@@ -1017,6 +1052,34 @@ macro_rules! any_internal_array {
 #[doc(hidden)]
 macro_rules! any_unexpected {
     () => {};
+}
+
+/// The deepest arrays and objects nest in `src`, read as JSON: brackets inside strings are not
+/// counted. Malformed JSON gets some answer, and `serde_json` then rejects it.
+fn json_nesting_depth(src: &str) -> usize {
+    let (mut depth, mut deepest) = (0usize, 0usize);
+    let (mut in_string, mut escaped) = (false, false);
+    for b in src.bytes() {
+        if in_string {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'[' | b'{' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
 }
 
 #[macro_export]
