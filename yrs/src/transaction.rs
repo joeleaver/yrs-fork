@@ -796,7 +796,7 @@ impl<'doc> TransactionMut<'doc> {
         while let Some(ptr) = pending.pop() {
             let id = *ptr.id();
             if !self.delete_one(ptr, &mut pending) {
-                // Whis will be gc'd later and we want to merge it if possible
+                // This will be gc'd later and we want to merge it if possible
                 // We try to merge all deleted items after each transaction,
                 // but we have no knowledge about that this needs to be merged
                 // since it is not in transaction.ds. Hence we add it to transaction._mergeStructs
@@ -811,67 +811,72 @@ impl<'doc> TransactionMut<'doc> {
     /// that the first is popped first. Returns false if the item was already deleted (and then
     /// pushes nothing).
     fn delete_one(&mut self, mut item: ItemPtr, pending: &mut Vec<ItemPtr>) -> bool {
-        if item.is_deleted() {
-            return false;
-        }
         let children_from = pending.len();
+        let mut result = false;
+
+        let ptr = item.clone();
         let store = self.store.deref();
-        if item.parent_sub.is_none() && item.is_countable() {
-            if let TypePtr::Branch(mut parent) = item.parent {
-                parent.block_len -= item.len();
-                parent.content_len -= item.content_len(store.offset_kind);
-            }
-        }
-
-        item.mark_as_deleted();
-        self.delete_set.insert(item.id.clone(), item.len());
-        if let Some(parent) = item.parent.as_branch() {
-            self.add_changed_type(*parent, item.parent_sub.clone());
-        } else {
-            // parent has been GC'ed
-        }
-
-        match &mut item.content {
-            ItemContent::Doc(_, doc) => {
-                let subdocs = self.subdocs.get_or_init();
-                let addr = doc.addr();
-                if subdocs.added.remove(&addr).is_none() {
-                    subdocs.removed.insert(addr, doc.clone());
+        if !item.is_deleted() {
+            if item.parent_sub.is_none() && item.is_countable() {
+                if let TypePtr::Branch(mut parent) = item.parent {
+                    parent.block_len -= item.len();
+                    parent.content_len -= item.content_len(store.offset_kind);
                 }
             }
-            ItemContent::Type(inner) => {
-                let branch_ptr = BranchPtr::from(inner);
-                #[cfg(feature = "weak")]
-                if let crate::types::TypeRef::WeakLink(source) = &branch_ptr.type_ref {
-                    source.unlink_all(self, branch_ptr);
-                }
-                let mut ptr = branch_ptr.start;
-                self.changed.remove(&TypePtr::Branch(branch_ptr));
 
-                while let Some(item) = ptr.as_deref() {
-                    if !item.is_deleted() {
-                        pending.push(ptr.unwrap());
+            item.mark_as_deleted();
+            self.delete_set.insert(item.id.clone(), item.len());
+            if let Some(parent) = item.parent.as_branch() {
+                self.add_changed_type(*parent, item.parent_sub.clone());
+            } else {
+                // parent has been GC'ed
+            }
+
+            match &mut item.content {
+                ItemContent::Doc(_, doc) => {
+                    let subdocs = self.subdocs.get_or_init();
+                    let addr = doc.addr();
+                    if subdocs.added.remove(&addr).is_none() {
+                        subdocs.removed.insert(addr, doc.clone());
+                    }
+                }
+                ItemContent::Type(inner) => {
+                    let branch_ptr = BranchPtr::from(inner);
+                    #[cfg(feature = "weak")]
+                    if let crate::types::TypeRef::WeakLink(source) = &branch_ptr.type_ref {
+                        source.unlink_all(self, branch_ptr);
+                    }
+                    let mut ptr = branch_ptr.start;
+                    self.changed.remove(&TypePtr::Branch(branch_ptr));
+
+                    while let Some(item) = ptr.as_deref() {
+                        if !item.is_deleted() {
+                            pending.push(ptr.unwrap());
+                        }
+
+                        ptr = item.right.clone();
                     }
 
-                    ptr = item.right.clone();
+                    for ptr in branch_ptr.map.values() {
+                        pending.push(ptr.clone());
+                    }
+                    // The first child is popped first.
+                    pending[children_from..].reverse();
                 }
+                _ => { /* nothing to do for other content types */ }
+            }
+            if item.info.is_linked() {
+                // notify links that current element has been removed
+                if let Some(linked_by) = self.store.linked_by.remove(&item) {
+                    for link in linked_by {
+                        self.add_changed_type(link, item.parent_sub.clone());
+                    }
+                }
+            }
+            result = true;
+        }
 
-                for ptr in branch_ptr.map.values() {
-                    pending.push(ptr.clone());
-                }
-                pending[children_from..].reverse();
-            }
-            _ => { /* nothing to do for other content types */ }
-        }
-        if item.info.is_linked() {
-            // notify links that current element has been removed
-            if let Some(linked_by) = self.store.linked_by.remove(&item) {
-                for link in linked_by {
-                    self.add_changed_type(link, item.parent_sub.clone());
-                }
-            }
-        }
-        true
+        result
     }
 
     /// Applies a deserialized [Update] contents into a document owning current transaction. Update
@@ -1456,10 +1461,8 @@ impl<'doc> TransactionMut<'doc> {
         /// changes are encoded using lib0 v1 encoding and can be decoded using [Update::decode_v1]
         /// if necessary or passed to remote peers right away. This callback is triggered on
         /// function commit.
-        observe_update_v1,
-        unobserve_update_v1,
-        update_v1_events,
-        FnMut(&TransactionMut, &UpdateEvent)
+        observe_update_v1, unobserve_update_v1,
+        update_v1_events, FnMut(&TransactionMut, &UpdateEvent)
     );
 
     define_doc_observer!(
@@ -1467,19 +1470,15 @@ impl<'doc> TransactionMut<'doc> {
         /// changes are encoded using lib0 v2 encoding and can be decoded using [Update::decode_v2]
         /// if necessary or passed to remote peers right away. This callback is triggered on
         /// function commit.
-        observe_update_v2,
-        unobserve_update_v2,
-        update_v2_events,
-        FnMut(&TransactionMut, &UpdateEvent)
+        observe_update_v2, unobserve_update_v2,
+        update_v2_events, FnMut(&TransactionMut, &UpdateEvent)
     );
 
     define_doc_observer!(
         /// Subscribe callback function to updates on the `Doc`. The callback will receive state
         /// updates and deletions when a document transaction is committed.
-        observe_transaction_cleanup,
-        unobserve_transaction_cleanup,
-        transaction_cleanup_events,
-        FnMut(&TransactionMut, &TransactionCleanupEvent)
+        observe_transaction_cleanup, unobserve_transaction_cleanup,
+        transaction_cleanup_events, FnMut(&TransactionMut, &TransactionCleanupEvent)
     );
 
     define_doc_observer!(
@@ -1493,28 +1492,22 @@ impl<'doc> TransactionMut<'doc> {
         /// Subscribe a callback that fires after the transaction body completes but before
         /// type-level observers are triggered. This is used by attribution managers to update
         /// their internal state before any observer reads attribution data.
-        observe_before_observer_calls,
-        unobserve_before_observer_calls,
-        before_observer_calls_events,
-        FnMut(&TransactionMut)
+        observe_before_observer_calls, unobserve_before_observer_calls,
+        before_observer_calls_events, FnMut(&TransactionMut)
     );
 
     define_doc_observer!(
         /// Subscribe callback function, that will be called whenever a subdocuments inserted in
         /// this [Doc] will request a load.
-        observe_subdocs,
-        unobserve_subdocs,
-        subdocs_events,
-        FnMut(&TransactionMut, &SubdocsEvent)
+        observe_subdocs, unobserve_subdocs,
+        subdocs_events, FnMut(&TransactionMut, &SubdocsEvent)
     );
 
     define_doc_observer!(
         /// Subscribe callback function, that will be called whenever a [Doc::destroy] has been
         /// called.
-        observe_destroy,
-        unobserve_destroy,
-        destroy_events,
-        FnMut(&TransactionMut, &Doc)
+        observe_destroy, unobserve_destroy,
+        destroy_events, FnMut(&TransactionMut, &Doc)
     );
 }
 
