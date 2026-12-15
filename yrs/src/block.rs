@@ -2140,27 +2140,63 @@ impl ItemContent {
         }
     }
 
+    /// Garbage collects the items nested in this content, when it is a shared type: each deleted
+    /// one, with the items nested in it, is marked for the `collector` to replace.
+    ///
+    /// The walk keeps its pending items in an explicit work list instead of recursing through
+    /// [Item::gc], so the stack it needs does not grow with how deep the types are nested: a
+    /// remote peer can nest them as deep as it likes. It visits and marks the items in the same
+    /// order as that recursion did (an item's nested items, each one's subtree in turn, then the
+    /// item itself).
     pub(crate) fn gc(&mut self, collector: &mut GCCollector) {
-        match self {
-            ItemContent::Type(branch) => {
-                let mut curr = branch.start.take();
-                while let Some(mut item) = curr {
-                    curr = item.right.clone();
-                    item.gc(collector, true);
-                }
-
-                for (_, ptr) in branch.map.drain() {
-                    curr = Some(ptr);
-                    while let Some(mut item) = curr {
-                        curr = item.left.clone();
-                        item.gc(collector, true);
-                        continue;
+        let mut pending: Vec<GcStep> = Vec::new();
+        Self::push_gc_children(self, &mut pending);
+        while let Some(step) = pending.pop() {
+            match step {
+                GcStep::Visit(mut item) => {
+                    // What `item.gc(collector, true)` did, with its content's items queued
+                    // instead of collected on the spot.
+                    if item.is_deleted() {
+                        pending.push(GcStep::Mark(item.id));
+                        Self::push_gc_children(&mut item.content, &mut pending);
                     }
                 }
+                GcStep::Mark(id) => collector.mark(&id),
             }
-            _ => {}
         }
     }
+
+    /// Detaches the items of this content, when it is a shared type, and queues them on `pending`
+    /// to be visited in order: the list's items left to right, then each map entry's items from
+    /// the newest leftwards.
+    fn push_gc_children(content: &mut ItemContent, pending: &mut Vec<GcStep>) {
+        if let ItemContent::Type(branch) = content {
+            let from = pending.len();
+            let mut curr = branch.start.take();
+            while let Some(item) = curr {
+                curr = item.right.clone();
+                pending.push(GcStep::Visit(item));
+            }
+
+            for (_, ptr) in branch.map.drain() {
+                curr = Some(ptr);
+                while let Some(item) = curr {
+                    curr = item.left.clone();
+                    pending.push(GcStep::Visit(item));
+                }
+            }
+            // The first to visit is popped first.
+            pending[from..].reverse();
+        }
+    }
+}
+
+/// One step of [ItemContent::gc]'s walk over nested items.
+enum GcStep {
+    /// Collect an item and, if it is deleted, the items nested in it.
+    Visit(ItemPtr),
+    /// Mark a deleted item, whose nested items are all collected, for the collector.
+    Mark(ID),
 }
 
 impl Clone for ItemContent {
