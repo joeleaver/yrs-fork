@@ -782,8 +782,36 @@ impl<'doc> TransactionMut<'doc> {
 
     /// Delete item under given pointer.
     /// Returns true if block was successfully deleted, false if it was already deleted in the past.
-    pub(crate) fn delete(&mut self, mut item: ItemPtr) -> bool {
-        let mut recurse = Vec::new();
+    ///
+    /// Deleting a shared type deletes every item nested inside it. That walk keeps its pending
+    /// items in an explicit work list instead of recursing, so the stack it needs does not grow
+    /// with how deep the types are nested: a remote peer can nest them as deep as it likes. The
+    /// items are visited in the same order as a depth-first recursion would visit them (an item,
+    /// then each of its children's subtrees in turn), so the delete set, the changed types and
+    /// the blocks queued for merging come out exactly as they did when this recursed.
+    pub(crate) fn delete(&mut self, item: ItemPtr) -> bool {
+        // Items left to visit, the next one last: a nested type pushes its children in reverse.
+        let mut pending: Vec<ItemPtr> = Vec::new();
+        let result = self.delete_one(item, &mut pending);
+        while let Some(ptr) = pending.pop() {
+            let id = *ptr.id();
+            if !self.delete_one(ptr, &mut pending) {
+                // This will be gc'd later and we want to merge it if possible
+                // We try to merge all deleted items after each transaction,
+                // but we have no knowledge about that this needs to be merged
+                // since it is not in transaction.ds. Hence we add it to transaction._mergeStructs
+                self.merge_blocks.push(id);
+            }
+        }
+        result
+    }
+
+    /// Deletes a single item, without its nested items: when it holds a shared type, the type's
+    /// items are pushed onto `pending` for [TransactionMut::delete] to visit, in reverse order so
+    /// that the first is popped first. Returns false if the item was already deleted (and then
+    /// pushes nothing).
+    fn delete_one(&mut self, mut item: ItemPtr, pending: &mut Vec<ItemPtr>) -> bool {
+        let children_from = pending.len();
         let mut result = false;
 
         let ptr = item.clone();
@@ -823,15 +851,17 @@ impl<'doc> TransactionMut<'doc> {
 
                     while let Some(item) = ptr.as_deref() {
                         if !item.is_deleted() {
-                            recurse.push(ptr.unwrap());
+                            pending.push(ptr.unwrap());
                         }
 
                         ptr = item.right.clone();
                     }
 
                     for ptr in branch_ptr.map.values() {
-                        recurse.push(ptr.clone());
+                        pending.push(ptr.clone());
                     }
+                    // The first child is popped first.
+                    pending[children_from..].reverse();
                 }
                 _ => { /* nothing to do for other content types */ }
             }
@@ -844,17 +874,6 @@ impl<'doc> TransactionMut<'doc> {
                 }
             }
             result = true;
-        }
-
-        for &ptr in recurse.iter() {
-            let id = *ptr.id();
-            if !self.delete(ptr) {
-                // Whis will be gc'd later and we want to merge it if possible
-                // We try to merge all deleted items after each transaction,
-                // but we have no knowledge about that this needs to be merged
-                // since it is not in transaction.ds. Hence we add it to transaction._mergeStructs
-                self.merge_blocks.push(id);
-            }
         }
 
         result
