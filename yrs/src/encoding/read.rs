@@ -41,6 +41,9 @@ impl Error {
 pub enum MalformedKind {
     Utf8,
     EmptyBlock,
+    /// An [`Any`](crate::Any) value whose arrays and maps nest more than
+    /// [`MAX_NESTING_DEPTH`](crate::any::MAX_NESTING_DEPTH) deep.
+    NestingTooDeep,
 }
 
 impl Display for MalformedKind {
@@ -48,6 +51,11 @@ impl Display for MalformedKind {
         match self {
             MalformedKind::Utf8 => write!(f, "invalid UTF-8 sequence"),
             MalformedKind::EmptyBlock => write!(f, "block cannot have 0 length"),
+            MalformedKind::NestingTooDeep => write!(
+                f,
+                "value nested more than {} arrays or maps deep",
+                crate::any::MAX_NESTING_DEPTH
+            ),
         }
     }
 }
