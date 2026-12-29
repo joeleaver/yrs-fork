@@ -293,27 +293,120 @@ pub trait ReadTxn: Sized {
     /// itself, is not returned.
     fn live_map_entries(&self, ids: &IdSet) -> Vec<LiveMapEntry> {
         let mut entries = Vec::new();
-        for (client, ranges) in ids.iter() {
-            let Some(blocks) = self.store().blocks.get_client(client) else {
-                continue;
-            };
-            for range in ranges.iter() {
-                let mut next = blocks.find_index(range.start);
-                while let Some(block) = next.and_then(|index| blocks.get(index)) {
-                    if block.as_ref().clock_start() >= range.end {
-                        break;
-                    }
-                    if let Some(entry) = block
-                        .as_item()
-                        .and_then(|item| LiveMapEntry::new(item, ids))
-                    {
-                        entries.push(entry);
-                    }
-                    next = next.map(|index| index + 1);
+        for_each_live_item(self.store(), ids, |item| {
+            entries.extend(LiveMapEntry::new(item, ids))
+        });
+        entries
+    }
+
+    /// Returns the formatting markers of attribute `key` among `ids` whose deletion, with that
+    /// of all of `ids`, would leave the item they start at without the attribute.
+    fn live_formats(&self, ids: &IdSet, key: &str) -> Vec<LiveFormat> {
+        let mut formats = Vec::new();
+        for_each_live_item(self.store(), ids, |item| {
+            formats.extend(LiveFormat::new(item, ids, key))
+        });
+        formats
+    }
+
+    /// Returns the value of the formatting attribute `key` the item `id` of a text has.
+    fn format_at(&self, id: &ID, key: &str) -> Option<Any> {
+        let item = self.store().blocks.get_item(id)?;
+        format_before(item.left, key, &IdSet::new())
+    }
+}
+
+fn for_each_live_item(store: &Store, ids: &IdSet, mut f: impl FnMut(&Item)) {
+    for (client, ranges) in ids.iter() {
+        let Some(blocks) = store.blocks.get_client(client) else {
+            continue;
+        };
+        for range in ranges.iter() {
+            let mut next = blocks.find_index(range.start);
+            while let Some(block) = next.and_then(|index| blocks.get(index)) {
+                if block.as_ref().clock_start() >= range.end {
+                    break;
                 }
+                if let Some(item) = block.as_item().filter(|item| !item.is_deleted()) {
+                    f(item);
+                }
+                next = next.map(|index| index + 1);
             }
         }
-        entries
+    }
+}
+
+/// The value of the formatting attribute `key` after `item`, without the markers in `without`.
+fn format_before(mut item: Option<ItemPtr>, key: &str, without: &IdSet) -> Option<Any> {
+    while let Some(current) = item {
+        if let ItemContent::Format(k, value) = &current.content {
+            if &**k == key && !current.is_deleted() && !without.contains(&current.id) {
+                return Some(Any::clone(value)).filter(|value| *value != Any::Null);
+            }
+        }
+        item = current.left;
+    }
+    None
+}
+
+/// A formatting marker the next item depends on. See [ReadTxn::live_formats].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveFormat {
+    /// The marker.
+    pub block: BlockRange,
+    /// The first element after it that is not deleted.
+    pub item: ID,
+    /// The character that element is, if it is one.
+    pub text: Option<char>,
+}
+
+impl LiveFormat {
+    fn new(marker: &Item, ids: &IdSet, key: &str) -> Option<Self> {
+        let is_marker = |item: &Item| match &item.content {
+            ItemContent::Format(k, value) if &**k == key => Some(**value != Any::Null),
+            _ => None,
+        };
+        if is_marker(marker) != Some(true) {
+            return None;
+        }
+        let parent = marker.parent.as_branch()?.item;
+        if parent.is_some_and(|parent| parent.is_deleted() || ids.contains(parent.id())) {
+            return None;
+        }
+        let mut next = marker.right;
+        let (item, clock) = loop {
+            let item = next?;
+            if !item.is_deleted() {
+                if is_marker(&item).is_some() && !ids.contains(item.id()) {
+                    return None;
+                }
+                let id = *item.id();
+                let mut clocks = id.clock..id.clock + item.len();
+                let left = clocks.find(|&clock| !ids.contains(&ID::new(id.client, clock)));
+                if let (true, Some(clock)) = (item.is_countable(), left) {
+                    break (item, clock);
+                }
+            }
+            next = item.right;
+        };
+        if format_before(marker.left, key, ids).is_some() {
+            return None;
+        }
+        let id = *item.id();
+        let mut offset = 0;
+        let text = match &item.content {
+            ItemContent::String(text) => text.as_str().chars().find(|c| {
+                let here = offset == (clock - id.clock) as usize;
+                offset += c.len_utf16();
+                here
+            }),
+            _ => None,
+        };
+        Some(LiveFormat {
+            block: BlockRange::new(marker.id, marker.len()),
+            item: ID::new(id.client, clock),
+            text,
+        })
     }
 }
 
@@ -332,9 +425,6 @@ pub struct LiveMapEntry {
 impl LiveMapEntry {
     fn new(item: &Item, ids: &IdSet) -> Option<Self> {
         let key = item.parent_sub.clone()?;
-        if item.is_deleted() {
-            return None;
-        }
         let map = item.parent.as_branch()?.item;
         if map.is_some_and(|map| map.is_deleted() || ids.contains(map.id())) {
             return None;

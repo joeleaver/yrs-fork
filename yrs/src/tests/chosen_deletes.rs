@@ -1,10 +1,10 @@
 //! What rinch parts an update with (rinch #3964): [TransactionMut::apply_update_with],
-//! [ReadTxn::live_map_entries] and [DecoderV1::position].
+//! [ReadTxn::live_map_entries], [ReadTxn::live_formats] and [DecoderV1::position].
 
 use crate::encoding::read::Read;
 use crate::updates::decoder::{Decode, DecoderV1};
 use crate::{
-    Any, Array, Doc, IdSet, LiveMapEntry, Map, MapPrelim, MapRef, Out, ReadTxn, StateVector,
+    Any, Array, Doc, IdSet, LiveMapEntry, Map, MapPrelim, MapRef, Out, ReadTxn, StateVector, Text,
     Transact, TransactionMut, Update,
 };
 
@@ -123,4 +123,33 @@ fn a_decoder_says_how_far_it_read() {
     decoder.read_u8().unwrap();
     decoder.read_var::<u32>().unwrap();
     assert_eq!(decoder.position(), 3);
+}
+
+#[test]
+fn a_marker_is_live_only_for_what_it_leaves_unformatted() {
+    let doc = Doc::with_client_id(1);
+    let text = doc.get_or_insert_text("text");
+    let bold = |on: bool| crate::types::Attrs::from([("b".into(), Any::Bool(on))]);
+    text.insert(&mut doc.transact_mut(), 0, "a\u{1F600}bc");
+    let before = doc.transact().state_vector();
+    // `bc`, after three units of UTF-16.
+    text.format(&mut doc.transact_mut(), 5, 2, bold(true));
+    let markers = Update::decode_v1(&doc.transact().encode_diff_v1(&before)).unwrap();
+    let ids = markers.insertions(true);
+    let id = |clock| crate::ID::new(crate::ClientID::new(1), clock);
+    let formats = doc.transact().live_formats(&ids, "b");
+    assert_eq!(formats.len(), 1);
+    assert_eq!((formats[0].item, formats[0].text), (id(3), Some('b')));
+    assert_eq!(doc.transact().live_formats(&ids, "i"), vec![]);
+    assert_eq!(doc.transact().format_at(&id(3), "b"), Some(Any::Bool(true)));
+
+    // A deleted character is passed over.
+    let mut more = ids.clone();
+    more.insert(id(3), 1);
+    let formats = doc.transact().live_formats(&more, "b");
+    assert_eq!((formats[0].item, formats[0].text), (id(4), Some('c')));
+
+    // Another marker takes over.
+    text.format(&mut doc.transact_mut(), 5, 2, bold(false));
+    assert_eq!(doc.transact().live_formats(&ids, "b"), vec![]);
 }
