@@ -1,0 +1,126 @@
+//! What rinch parts an update with (rinch #3964): [TransactionMut::apply_update_with],
+//! [ReadTxn::live_map_entries] and [DecoderV1::position].
+
+use crate::encoding::read::Read;
+use crate::updates::decoder::{Decode, DecoderV1};
+use crate::{
+    Any, Array, Doc, IdSet, LiveMapEntry, Map, MapPrelim, MapRef, Out, ReadTxn, StateVector,
+    Transact, TransactionMut, Update,
+};
+
+/// `list: [{type: "p", attrs: {id: 1}}]`, and the map in it.
+fn block() -> (Doc, MapRef) {
+    let doc = Doc::with_client_id(1);
+    let list = doc.get_or_insert_array("list");
+    let block = {
+        let mut txn = doc.transact_mut();
+        let block = list.push_back(&mut txn, MapPrelim::default());
+        block.insert(&mut txn, "type", "p");
+        let attrs = block.insert(&mut txn, "attrs", MapPrelim::default());
+        attrs.insert(&mut txn, "id", 1);
+        block
+    };
+    (doc, block)
+}
+
+fn all_of(doc: &Doc) -> Update {
+    let bytes = doc.transact().encode_diff_v1(&StateVector::default());
+    Update::decode_v1(&bytes).unwrap()
+}
+
+fn copy_of(doc: &Doc) -> Doc {
+    let copy = Doc::with_client_id(9);
+    copy.transact_mut().apply_update(all_of(doc)).unwrap();
+    copy
+}
+
+fn block_in(doc: &Doc) -> MapRef {
+    let list = doc.get_or_insert_array("list");
+    let Some(Out::YMap(block)) = list.get(&doc.transact(), 0) else {
+        panic!("no map");
+    };
+    block
+}
+
+fn keys(entries: &[LiveMapEntry]) -> Vec<(&str, Option<&str>)> {
+    let mut keys: Vec<_> = entries
+        .iter()
+        .map(|e| (&*e.key, e.map_key.as_deref()))
+        .collect();
+    keys.sort();
+    keys
+}
+
+/// Takes the current value of `type` out of the deletions.
+fn spare_type(txn: &TransactionMut, ids: &mut IdSet) {
+    for entry in txn.live_map_entries(ids) {
+        if &*entry.key == "type" {
+            ids.remove_range(&entry.block);
+        }
+    }
+}
+
+#[test]
+fn a_deletion_that_is_taken_out_is_not_made_nor_pending() {
+    let (doc, block) = block();
+    let copy = copy_of(&doc);
+    block.remove(&mut doc.transact_mut(), "type");
+    block.remove(&mut doc.transact_mut(), "attrs");
+    copy.transact_mut()
+        .apply_update_with(all_of(&doc), spare_type)
+        .unwrap();
+    let there = block_in(&copy);
+    let txn = copy.transact();
+    assert_eq!(there.get(&txn, "type"), Some(Out::Any(Any::from("p"))));
+    assert_eq!(there.get(&txn, "attrs"), None);
+    assert!(!txn.has_missing_updates());
+}
+
+/// The new value is in when the deletions are offered, and has deleted the old one.
+#[test]
+fn a_value_that_was_replaced_is_not_live() {
+    let (doc, block) = block();
+    let copy = copy_of(&doc);
+    block.insert(&mut doc.transact_mut(), "type", "h");
+    copy.transact_mut()
+        .apply_update_with(all_of(&doc), |txn, ids| {
+            assert!(!ids.is_empty());
+            assert_eq!(txn.live_map_entries(ids), vec![]);
+        })
+        .unwrap();
+    let there = block_in(&copy);
+    let value = there.get(&copy.transact(), "type");
+    assert_eq!(value, Some(Out::Any(Any::from("h"))));
+}
+
+#[test]
+fn live_entries_are_named_with_the_key_of_their_map() {
+    let (doc, block) = block();
+    let everything = all_of(&doc).insertions(true);
+    // The block is among the ids, so what is in it goes with it.
+    assert_eq!(doc.transact().live_map_entries(&everything), vec![]);
+    let mut ids = everything;
+    ids.remove_range(&crate::block::BlockRange::new(
+        crate::ID::new(crate::ClientID::new(1), 0),
+        1,
+    ));
+    let entries = doc.transact().live_map_entries(&ids);
+    assert_eq!(keys(&entries), [("attrs", None), ("type", None)]);
+    // And without the attributes' map.
+    let attrs = entries.iter().find(|e| &*e.key == "attrs").unwrap();
+    ids.remove_range(&attrs.block);
+    let entries = doc.transact().live_map_entries(&ids);
+    assert_eq!(keys(&entries), [("id", Some("attrs")), ("type", None)]);
+    block.remove(&mut doc.transact_mut(), "attrs");
+    let entries = doc.transact().live_map_entries(&ids);
+    assert_eq!(keys(&entries), [("type", None)]);
+}
+
+#[test]
+fn a_decoder_says_how_far_it_read() {
+    let mut decoder = DecoderV1::from([1u8, 0x80, 0x01, 7].as_slice());
+    assert_eq!(decoder.position(), 0);
+    decoder.read_u8().unwrap();
+    decoder.read_var::<u32>().unwrap();
+    assert_eq!(decoder.position(), 3);
+}

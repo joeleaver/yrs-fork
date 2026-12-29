@@ -82,6 +82,11 @@ impl<'a> DecoderV1<'a> {
         DecoderV1 { cursor }
     }
 
+    /// The number of bytes read so far.
+    pub fn position(&self) -> usize {
+        self.cursor.next
+    }
+
     fn read_id(&mut self) -> Result<ID, Error> {
         #[cfg(not(feature = "small-client"))]
         let client: u64 = self.read_var()?;

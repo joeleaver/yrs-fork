@@ -324,10 +324,16 @@ impl Update {
     /// pending update object is returned which contains blocks that couldn't be integrated, most
     /// likely because there were missing blocks that are used as a dependencies of other blocks
     /// contained in this update.
-    pub(crate) fn integrate(
+    ///
+    /// `choose` is given the delete set once the blocks are in, before it is applied.
+    pub(crate) fn integrate<F>(
         &mut self,
         txn: &mut TransactionMut,
-    ) -> Result<(Option<PendingUpdate>, Option<Update>), UpdateError> {
+        choose: F,
+    ) -> Result<(Option<PendingUpdate>, Option<Update>), UpdateError>
+    where
+        F: FnOnce(&TransactionMut, &mut IdSet),
+    {
         let remaining_blocks = if self.blocks.is_empty() {
             None
         } else {
@@ -372,6 +378,7 @@ impl Update {
             picker.pending()
         };
 
+        choose(txn, &mut self.delete_set);
         let remaining_ds = txn.apply_delete(&self.delete_set).map(|ds| {
             let mut update = Update::new();
             update.delete_set = ds;

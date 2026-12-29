@@ -287,6 +287,64 @@ pub trait ReadTxn: Sized {
         let store = self.store();
         store.pending.is_some() || store.pending_ds.is_some()
     }
+
+    /// Returns the entries of map-like types whose current value is among `ids`: those a deletion
+    /// of `ids` would leave without a value. An entry whose map is deleted, or is among `ids`
+    /// itself, is not returned.
+    fn live_map_entries(&self, ids: &IdSet) -> Vec<LiveMapEntry> {
+        let mut entries = Vec::new();
+        for (client, ranges) in ids.iter() {
+            let Some(blocks) = self.store().blocks.get_client(client) else {
+                continue;
+            };
+            for range in ranges.iter() {
+                let mut next = blocks.find_index(range.start);
+                while let Some(block) = next.and_then(|index| blocks.get(index)) {
+                    if block.as_ref().clock_start() >= range.end {
+                        break;
+                    }
+                    if let Some(entry) = block
+                        .as_item()
+                        .and_then(|item| LiveMapEntry::new(item, ids))
+                    {
+                        entries.push(entry);
+                    }
+                    next = next.map(|index| index + 1);
+                }
+            }
+        }
+        entries
+    }
+}
+
+/// The current value of a map entry. See [ReadTxn::live_map_entries].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveMapEntry {
+    /// The block which holds the value.
+    pub block: BlockRange,
+    /// The key of the entry.
+    pub key: Arc<str>,
+    /// The key under which the map of this entry is stored in another map. `None` if it is
+    /// an element of a sequence or a root type.
+    pub map_key: Option<Arc<str>>,
+}
+
+impl LiveMapEntry {
+    fn new(item: &Item, ids: &IdSet) -> Option<Self> {
+        let key = item.parent_sub.clone()?;
+        if item.is_deleted() {
+            return None;
+        }
+        let map = item.parent.as_branch()?.item;
+        if map.is_some_and(|map| map.is_deleted() || ids.contains(map.id())) {
+            return None;
+        }
+        Some(LiveMapEntry {
+            block: BlockRange::new(item.id, item.len()),
+            key,
+            map_key: map.and_then(|map| map.parent_sub.clone()),
+        })
+    }
 }
 
 pub trait WriteTxn: Sized {
@@ -889,7 +947,21 @@ impl<'doc> TransactionMut<'doc> {
     /// Remote update integration requires that all to-be-integrated blocks must have their direct
     /// predecessors already in place. Out of order updates from the same peer will be stashed
     /// internally and their integration will be postponed until missing blocks arrive first.
-    pub fn apply_update(&mut self, mut update: Update) -> Result<(), UpdateError> {
+    pub fn apply_update(&mut self, update: Update) -> Result<(), UpdateError> {
+        self.apply_update_with(update, |_, _| ())
+    }
+
+    /// Applies an [Update] as [TransactionMut::apply_update] does, and lets `choose` take ids out
+    /// of the set of blocks the update deletes. It is called once, with this transaction, after
+    /// the blocks of the update were integrated and before anything in that set is deleted.
+    ///
+    /// What it takes out is forgotten here: it is not kept as pending, and a caller that wants it
+    /// deleted later has to apply it again. Deletions which were already pending, or which follow
+    /// from integrating a block (a new map entry deletes the one it replaces), are not offered.
+    pub fn apply_update_with<F>(&mut self, mut update: Update, choose: F) -> Result<(), UpdateError>
+    where
+        F: FnOnce(&TransactionMut, &mut IdSet),
+    {
         // force that transaction.local is set to non-local
         self.local = false;
         let store = self.store_mut();
@@ -899,7 +971,7 @@ impl<'doc> TransactionMut<'doc> {
         update.blocks.exclude(&known_state);
 
         // 2. Integrate incoming update
-        let (remaining, remaining_ds) = update.integrate(self)?;
+        let (remaining, remaining_ds) = update.integrate(self, choose)?;
 
         // 3. Check if we have pending updates to integrate
         let mut retry = false;

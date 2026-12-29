@@ -771,7 +771,7 @@ mod test {
 
         // decode an update incoming from A and integrate it at B
         let mut update = Update::decode_v1(binary.as_slice()).unwrap();
-        let pending = update.integrate(&mut t2).unwrap();
+        let pending = update.integrate(&mut t2, |_, _| ()).unwrap();
 
         assert!(pending.0.is_none());
         assert!(pending.1.is_none());

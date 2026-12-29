@@ -682,6 +682,7 @@ pub use crate::store::Store;
 pub use crate::transact::{
     AcquireTransaction, AcquireTransactionMut, AsyncTransact, Transact, TransactionAcqError,
 };
+pub use crate::transaction::LiveMapEntry;
 pub use crate::transaction::Origin;
 pub use crate::transaction::ReadTxn;
 pub use crate::transaction::RootRefs;
