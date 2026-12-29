@@ -299,6 +299,13 @@ pub trait ReadTxn: Sized {
         entries
     }
 
+    /// Whether the item `id` is, or was, a value of a map-like type's entry. What an update says
+    /// of an item that has a neighbour does not tell.
+    fn is_map_entry(&self, id: &ID) -> bool {
+        let item = self.store().blocks.get_item(id);
+        item.is_some_and(|item| item.parent_sub.is_some())
+    }
+
     /// Returns the formatting markers of attribute `key` among `ids` whose deletion, with that
     /// of all of `ids`, would leave the item they start at without the attribute.
     fn live_formats(&self, ids: &IdSet, key: &str) -> Vec<LiveFormat> {
