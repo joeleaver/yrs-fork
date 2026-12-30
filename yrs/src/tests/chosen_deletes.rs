@@ -137,21 +137,25 @@ fn a_marker_is_live_only_for_what_it_leaves_unformatted() {
     let markers = Update::decode_v1(&doc.transact().encode_diff_v1(&before)).unwrap();
     let ids = markers.insertions(true);
     let id = |clock| crate::ID::new(crate::ClientID::new(1), clock);
-    let formats = doc.transact().live_formats(&ids, "b");
-    assert_eq!(formats.len(), 1);
-    assert_eq!((formats[0].item, formats[0].text), (id(3), Some('b')));
-    assert_eq!(doc.transact().live_formats(&ids, "i"), vec![]);
+    let live = |ids: &IdSet, key: &str, char| {
+        let formats = doc.transact().live_formats(ids, key, char);
+        formats.into_iter().map(|f| f.chars).collect::<Vec<_>>()
+    };
+    assert_eq!(live(&ids, "b", 'b'), [[id(3)]]);
+    // Not only the first one after it.
+    assert_eq!(live(&ids, "b", 'c'), [[id(4)]]);
+    assert_eq!(live(&ids, "b", 'a'), Vec::<Vec<_>>::new());
+    assert_eq!(live(&ids, "i", 'b'), Vec::<Vec<_>>::new());
     assert_eq!(doc.transact().format_at(&id(3), "b"), Some(Any::Bool(true)));
 
-    // A deleted character is passed over.
+    // A character that goes too needs none.
     let mut more = ids.clone();
     more.insert(id(3), 1);
-    let formats = doc.transact().live_formats(&more, "b");
-    assert_eq!((formats[0].item, formats[0].text), (id(4), Some('c')));
+    assert_eq!(live(&more, "b", 'b'), Vec::<Vec<_>>::new());
 
     // Another marker takes over.
     text.format(&mut doc.transact_mut(), 5, 2, bold(false));
-    assert_eq!(doc.transact().live_formats(&ids, "b"), vec![]);
+    assert_eq!(live(&ids, "b", 'b'), Vec::<Vec<_>>::new());
 }
 
 #[test]

@@ -314,11 +314,11 @@ pub trait ReadTxn: Sized {
     }
 
     /// Returns the formatting markers of attribute `key` among `ids` whose deletion, with that
-    /// of all of `ids`, would leave the item they start at without the attribute.
-    fn live_formats(&self, ids: &IdSet, key: &str) -> Vec<LiveFormat> {
+    /// of all of `ids`, would leave a character `text` that they format without the attribute.
+    fn live_formats(&self, ids: &IdSet, key: &str, text: char) -> Vec<LiveFormat> {
         let mut formats = Vec::new();
         for_each_live_item(self.store(), ids, |item| {
-            formats.extend(LiveFormat::new(item, ids, key))
+            formats.extend(LiveFormat::new(item, ids, key, text))
         });
         formats
     }
@@ -363,19 +363,17 @@ fn format_before(mut item: Option<ItemPtr>, key: &str, without: &IdSet) -> Optio
     None
 }
 
-/// A formatting marker the next item depends on. See [ReadTxn::live_formats].
+/// A formatting marker which characters depend on. See [ReadTxn::live_formats].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveFormat {
     /// The marker.
     pub block: BlockRange,
-    /// The first element after it that is not deleted.
-    pub item: ID,
-    /// The character that element is, if it is one.
-    pub text: Option<char>,
+    /// The characters asked for that would be left without it, in order.
+    pub chars: Vec<ID>,
 }
 
 impl LiveFormat {
-    fn new(marker: &Item, ids: &IdSet, key: &str) -> Option<Self> {
+    fn new(marker: &Item, ids: &IdSet, key: &str, text: char) -> Option<Self> {
         let is_marker = |item: &Item| match &item.content {
             ItemContent::Format(k, value) if &**k == key => Some(**value != Any::Null),
             _ => None,
@@ -387,39 +385,32 @@ impl LiveFormat {
         if parent.is_some_and(|parent| parent.is_deleted() || ids.contains(parent.id())) {
             return None;
         }
+        let mut chars = Vec::new();
         let mut next = marker.right;
-        let (item, clock) = loop {
-            let item = next?;
+        while let Some(item) = next {
             if !item.is_deleted() {
-                if is_marker(&item).is_some() && !ids.contains(item.id()) {
-                    return None;
+                if is_marker(&item).is_some() {
+                    break;
                 }
-                let id = *item.id();
-                let mut clocks = id.clock..id.clock + item.len();
-                let left = clocks.find(|&clock| !ids.contains(&ID::new(id.client, clock)));
-                if let (true, Some(clock)) = (item.is_countable(), left) {
-                    break (item, clock);
+                if let ItemContent::String(content) = &item.content {
+                    let mut clock = item.id().clock;
+                    for char in content.as_str().chars() {
+                        let id = ID::new(item.id().client, clock);
+                        if char == text && !ids.contains(&id) {
+                            chars.push(id);
+                        }
+                        clock += char.len_utf16() as u32;
+                    }
                 }
             }
             next = item.right;
-        };
-        if format_before(marker.left, key, ids).is_some() {
+        }
+        if chars.is_empty() || format_before(marker.left, key, ids).is_some() {
             return None;
         }
-        let id = *item.id();
-        let mut offset = 0;
-        let text = match &item.content {
-            ItemContent::String(text) => text.as_str().chars().find(|c| {
-                let here = offset == (clock - id.clock) as usize;
-                offset += c.len_utf16();
-                here
-            }),
-            _ => None,
-        };
         Some(LiveFormat {
             block: BlockRange::new(marker.id, marker.len()),
-            item: ID::new(id.client, clock),
-            text,
+            chars,
         })
     }
 }
@@ -1651,8 +1642,10 @@ impl<'doc> TransactionMut<'doc> {
         /// changes are encoded using lib0 v1 encoding and can be decoded using [Update::decode_v1]
         /// if necessary or passed to remote peers right away. This callback is triggered on
         /// function commit.
-        observe_update_v1, unobserve_update_v1,
-        update_v1_events, FnMut(&TransactionMut, &UpdateEvent)
+        observe_update_v1,
+        unobserve_update_v1,
+        update_v1_events,
+        FnMut(&TransactionMut, &UpdateEvent)
     );
 
     define_doc_observer!(
@@ -1660,15 +1653,19 @@ impl<'doc> TransactionMut<'doc> {
         /// changes are encoded using lib0 v2 encoding and can be decoded using [Update::decode_v2]
         /// if necessary or passed to remote peers right away. This callback is triggered on
         /// function commit.
-        observe_update_v2, unobserve_update_v2,
-        update_v2_events, FnMut(&TransactionMut, &UpdateEvent)
+        observe_update_v2,
+        unobserve_update_v2,
+        update_v2_events,
+        FnMut(&TransactionMut, &UpdateEvent)
     );
 
     define_doc_observer!(
         /// Subscribe callback function to updates on the `Doc`. The callback will receive state
         /// updates and deletions when a document transaction is committed.
-        observe_transaction_cleanup, unobserve_transaction_cleanup,
-        transaction_cleanup_events, FnMut(&TransactionMut, &TransactionCleanupEvent)
+        observe_transaction_cleanup,
+        unobserve_transaction_cleanup,
+        transaction_cleanup_events,
+        FnMut(&TransactionMut, &TransactionCleanupEvent)
     );
 
     define_doc_observer!(
@@ -1682,22 +1679,28 @@ impl<'doc> TransactionMut<'doc> {
         /// Subscribe a callback that fires after the transaction body completes but before
         /// type-level observers are triggered. This is used by attribution managers to update
         /// their internal state before any observer reads attribution data.
-        observe_before_observer_calls, unobserve_before_observer_calls,
-        before_observer_calls_events, FnMut(&TransactionMut)
+        observe_before_observer_calls,
+        unobserve_before_observer_calls,
+        before_observer_calls_events,
+        FnMut(&TransactionMut)
     );
 
     define_doc_observer!(
         /// Subscribe callback function, that will be called whenever a subdocuments inserted in
         /// this [Doc] will request a load.
-        observe_subdocs, unobserve_subdocs,
-        subdocs_events, FnMut(&TransactionMut, &SubdocsEvent)
+        observe_subdocs,
+        unobserve_subdocs,
+        subdocs_events,
+        FnMut(&TransactionMut, &SubdocsEvent)
     );
 
     define_doc_observer!(
         /// Subscribe callback function, that will be called whenever a [Doc::destroy] has been
         /// called.
-        observe_destroy, unobserve_destroy,
-        destroy_events, FnMut(&TransactionMut, &Doc)
+        observe_destroy,
+        unobserve_destroy,
+        destroy_events,
+        FnMut(&TransactionMut, &Doc)
     );
 }
 
