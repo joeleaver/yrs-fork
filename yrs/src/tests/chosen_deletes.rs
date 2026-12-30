@@ -155,15 +155,21 @@ fn a_marker_is_live_only_for_what_it_leaves_unformatted() {
 }
 
 #[test]
-fn an_entry_that_was_replaced_is_still_one() {
+fn a_value_that_was_replaced_is_known_as_one() {
     let doc = Doc::with_client_id(1);
     let (map, text) = (doc.get_or_insert_map("map"), doc.get_or_insert_text("text"));
     map.insert(&mut doc.transact_mut(), "key", 1);
     map.insert(&mut doc.transact_mut(), "key", 2);
     text.insert(&mut doc.transact_mut(), 0, "a");
-    let is_entry = |clock| {
+    let value = |clock| {
         let id = crate::ID::new(crate::ClientID::new(1), clock);
-        doc.transact().is_map_entry(&id)
+        let value = doc.transact().map_value(&id)?;
+        Some((value.is_last, value.is_deleted))
     };
-    assert_eq!([0, 1, 2, 3].map(is_entry), [true, true, false, false]);
+    assert_eq!(value(0), Some((false, true)));
+    assert_eq!(value(1), Some((true, false)));
+    assert_eq!(value(2), None);
+    assert_eq!(value(3), None);
+    map.remove(&mut doc.transact_mut(), "key");
+    assert_eq!(value(1), Some((true, true)));
 }

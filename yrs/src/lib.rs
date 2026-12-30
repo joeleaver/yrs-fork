@@ -684,6 +684,7 @@ pub use crate::transact::{
 };
 pub use crate::transaction::LiveFormat;
 pub use crate::transaction::LiveMapEntry;
+pub use crate::transaction::MapValue;
 pub use crate::transaction::Origin;
 pub use crate::transaction::ReadTxn;
 pub use crate::transaction::RootRefs;

@@ -299,11 +299,18 @@ pub trait ReadTxn: Sized {
         entries
     }
 
-    /// Whether the item `id` is, or was, a value of a map-like type's entry. What an update says
-    /// of an item that has a neighbour does not tell.
-    fn is_map_entry(&self, id: &ID) -> bool {
-        let item = self.store().blocks.get_item(id);
-        item.is_some_and(|item| item.parent_sub.is_some())
+    /// Returns what the item `id` is to a map-like type, if it is or was a value of an entry of
+    /// one. What an update says of an item that has a neighbour does not tell.
+    fn map_value(&self, id: &ID) -> Option<MapValue> {
+        let item = self.store().blocks.get_item(id)?;
+        let map = item.parent.as_branch()?.item;
+        Some(MapValue {
+            key: item.parent_sub.clone()?,
+            map_key: map.and_then(|map| map.parent_sub.clone()),
+            is_last: item.right.is_none(),
+            is_deleted: item.is_deleted(),
+            in_deleted: map.is_some_and(|map| map.is_deleted()),
+        })
     }
 
     /// Returns the formatting markers of attribute `key` among `ids` whose deletion, with that
@@ -415,6 +422,20 @@ impl LiveFormat {
             text,
         })
     }
+}
+
+/// A value, current or not, of a map entry. See [ReadTxn::map_value].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapValue {
+    /// The key of the entry.
+    pub key: Arc<str>,
+    /// The key the map itself is the value of, if it is in a map.
+    pub map_key: Option<Arc<str>>,
+    /// No other value took its place: the entry has this one, or none if this is deleted.
+    pub is_last: bool,
+    pub is_deleted: bool,
+    /// The map is deleted.
+    pub in_deleted: bool,
 }
 
 /// The current value of a map entry. See [ReadTxn::live_map_entries].
