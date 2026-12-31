@@ -4,8 +4,8 @@ use crate::types::text::YChange;
 use crate::types::{Attrs, Delta};
 use crate::updates::decoder::Decode;
 use crate::{
-    Any, ClientID, Differences, Doc, GetString, IdSet, Observable, OffsetKind, Options, ReadTxn, StateVector,
-    Text, TextRef, Transact, Update, ID,
+    Any, ClientID, Differences, Doc, GetString, IdSet, Observable, OffsetKind, Options, ReadTxn,
+    StateVector, Text, TextRef, Transact, Update, ID,
 };
 use std::sync::{Arc, Mutex};
 
@@ -69,7 +69,7 @@ fn an_update_is_compared_with_what_a_document_has() {
     };
     assert_eq!(compared(&ours), Differences::default());
     assert_eq!(compared(&theirs), Differences::default());
-    assert_eq!(compared(&others).other, Some(ID::new(ClientID::new(1), 0)));
+    assert_eq!(compared(&others).other, [ID::new(ClientID::new(1), 0)]);
     // half of the text is gone in one of them
     let (deleted, text) = doc(2);
     apply(&deleted, &state(&ours));
@@ -77,7 +77,7 @@ fn an_update_is_compared_with_what_a_document_has() {
     let mut gone = IdSet::new();
     gone.insert(ID::new(ClientID::new(1), 1), 2);
     let found = compared(&deleted);
-    assert_eq!((found.other, &found.gone), (None, &gone));
+    assert_eq!((found.other.len(), &found.gone), (0, &gone));
     let mut update = Update::new();
     update.delete(found.gone);
     ours.transact_mut().apply_update(update).unwrap();

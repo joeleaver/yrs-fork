@@ -13,10 +13,10 @@ use std::str::EncodeUtf16;
 /// What an update says otherwise than a document of the ids both have.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Differences {
-    /// The first id with another content in the update, or another place. Two replicas that
-    /// wrote under one client id make such blocks. Applying the update does not show them: a
-    /// document keeps the block it has.
-    pub other: Option<ID>,
+    /// Of each client the first id with another content in the update, or another place. Two
+    /// replicas that wrote under one client id make such blocks. Applying the update does not
+    /// show them: a document keeps the block it has.
+    pub other: Vec<ID>,
     /// What the document has and the update holds without content: it was deleted where the
     /// update comes from. The update need not have that in its delete set.
     pub gone: IdSet,
@@ -50,6 +50,7 @@ fn compare(
     found: &mut Differences,
 ) {
     let mut our = Reader::default();
+    let mut other = None;
     let mut index = 0;
     for block in theirs {
         if block.is_skip() || block.len() == 0 {
@@ -70,8 +71,9 @@ fn compare(
                     Block::Item(block) if !is_gone(block) => {
                         let same = same_place(own, block, clock)
                             && same_content((own, &mut our), (block, &mut their), clock, len);
-                        if !same && found.other.is_none() {
-                            found.other = Some(ID::new(client, clock));
+                        if !same && other.is_none() {
+                            other = Some(ID::new(client, clock));
+                            found.other.extend(other);
                         }
                     }
                     _ if own.is_deleted() => {}
