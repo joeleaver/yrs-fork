@@ -803,7 +803,7 @@ pub(crate) fn event_keys(
                             }
                         }
                     } else {
-                        let new_value = item.content.get_last().unwrap();
+                        let new_value = item.content.get_last().unwrap_or_default();
                         if let Some(prev) = prev.as_deref() {
                             if txn.has_deleted(&prev.id) {
                                 let old_value = prev.content.get_last().unwrap_or_default();

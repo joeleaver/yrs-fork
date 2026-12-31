@@ -1203,10 +1203,11 @@ where
     type Item = (&'a str, Out);
 
     fn next(&mut self) -> Option<Self::Item> {
-        let (key, block) = self.0.next()?;
-        match block.content.get_last() {
-            Some(value) => Some((key.as_ref(), value)),
-            None => self.next(),
+        loop {
+            let (key, block) = self.0.next()?;
+            if let Some(value) = block.content.get_last() {
+                return Some((key, value));
+            }
         }
     }
 }

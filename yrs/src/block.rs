@@ -1,7 +1,7 @@
 use crate::block_store::BlockStore;
 use crate::branch::{Branch, BranchPtr};
 use crate::doc::{DocAddr, OffsetKind};
-use crate::encoding::read::Error;
+use crate::encoding::read::{Error, MalformedKind, MAX_RESERVED};
 use crate::gc::GCCollector;
 use crate::slice::{BlockSlice, ItemSlice};
 use crate::store::Store;
@@ -97,6 +97,15 @@ impl ClientID {
         #[cfg(feature = "small-client")]
         {
             return ClientID(value as u32);
+        }
+    }
+
+    /// Creates a [ClientID] from a value read from an update, which can be any number.
+    pub(crate) fn decoded(value: u64) -> Result<Self, Error> {
+        if value & Self::MASK == 0 {
+            Ok(Self::new(value))
+        } else {
+            Err(Error::Malformed(MalformedKind::OutOfRange))
         }
     }
 
@@ -823,12 +832,10 @@ impl Item {
         self.len -= offset;
     }
 
-    fn needs_deletion(&self, parent: BranchPtr) -> bool {
-        // delete current item if its parent was deleted
-        if let Some(item) = parent.item {
-            if item.is_deleted() {
-                return true;
-            }
+    fn needs_deletion(&self, parent: BranchPtr, max_nesting: Option<u32>) -> bool {
+        // delete current item if its parent was deleted, or may hold nothing
+        if parent.drops_content(max_nesting) {
+            return true;
         }
 
         // delete current item if it's a Map entry and it's not the right most one entry
@@ -1007,13 +1014,12 @@ impl<'doc> TransactionMut<'doc> {
             item.trim(offset, store);
         }
 
-        // always try to copy over parent_sub from neighbor - this way we can reuse Arc<str> instead
-        // of allocating new one every time
-        item.parent_sub = match item.left.as_ref().and_then(|left| left.parent_sub.clone()) {
-            None => item.right.as_ref().and_then(|left| left.parent_sub.clone()),
-            parent_sub => parent_sub,
+        // always copy over parent_sub from neighbor - this way we can reuse Arc<str> instead of
+        // allocating new one every time. The left one goes first, as it does for the parent: the
+        // two an update names can be in different sequences.
+        if let Some(neighbor) = item.left.or(item.right) {
+            item.parent_sub = neighbor.parent_sub.clone();
         }
-        .or(item.parent_sub);
 
         let mut parent = match &item.parent {
             TypePtr::Branch(branch) => *branch,
@@ -1092,6 +1098,10 @@ impl<'doc> TransactionMut<'doc> {
         self.insert_set.insert(item.id, item.len);
         self.store.blocks.push(Block::Item(item));
         let item = &mut *item_ptr;
+        if let ItemContent::Type(branch) = &mut item.content {
+            // an item never changes its parent, so this holds for good
+            branch.depth = parent.depth.saturating_add(1);
+        }
 
         item.integrate_content(self);
         self.add_changed_type(parent, item.parent_sub.clone());
@@ -1106,7 +1116,7 @@ impl<'doc> TransactionMut<'doc> {
             }
         }
 
-        if item.needs_deletion(parent) {
+        if item.needs_deletion(parent, self.store.max_nesting) {
             self.delete(item_ptr);
         }
 
@@ -1856,7 +1866,10 @@ impl ItemContent {
 
     /// Reads a contents of current [ItemContent] into a given `buf`, starting from provided
     /// `offset`. Returns a number of elements read this way (it cannot be longer than `buf`'s len.
-    pub fn read(&self, offset: usize, buf: &mut [Out]) -> usize {
+    ///
+    /// Elements are counted in units of `encoding`, as [Item::content_len] counts them: a
+    /// character that takes several gives itself at the first one and empty strings after it.
+    pub fn read(&self, offset: usize, buf: &mut [Out], encoding: OffsetKind) -> usize {
         if buf.is_empty() {
             0
         } else {
@@ -1873,10 +1886,16 @@ impl ItemContent {
                     j
                 }
                 ItemContent::String(v) => {
-                    let chars = v.chars().skip(offset).take(buf.len());
+                    let units = v.chars().flat_map(|c| {
+                        let len = match encoding {
+                            OffsetKind::Bytes => c.len_utf8(),
+                            OffsetKind::Utf16 => c.len_utf16(),
+                        };
+                        std::iter::once(Some(c)).chain(std::iter::repeat(None).take(len - 1))
+                    });
                     let mut j = 0;
-                    for c in chars {
-                        buf[j] = Out::Any(Any::from(c.to_string()));
+                    for c in units.skip(offset).take(buf.len()) {
+                        buf[j] = Out::Any(Any::from(c.map(String::from).unwrap_or_default()));
                         j += 1;
                     }
                     j
@@ -1920,7 +1939,7 @@ impl ItemContent {
     pub fn get_content(&self) -> Vec<Out> {
         let len = self.len_utf16() as usize;
         let mut values = vec![Out::default(); len];
-        let read = self.read(0, &mut values);
+        let read = self.read(0, &mut values, OffsetKind::Utf16);
         if read == len {
             values
         } else {
@@ -2037,13 +2056,12 @@ impl ItemContent {
         match ref_num & 0b1111 {
             BLOCK_ITEM_DELETED_REF_NUMBER => Ok(ItemContent::Deleted(decoder.read_len()?)),
             BLOCK_ITEM_JSON_REF_NUMBER => {
-                let mut remaining = decoder.read_len()? as i32;
+                let len = decoder.read_len()? as usize;
                 let mut buf = Vec::new();
-                buf.try_reserve(remaining as usize)?;
+                buf.try_reserve(len.min(MAX_RESERVED))?;
 
-                while remaining >= 0 {
+                for _ in 0..len {
                     buf.push(decoder.read_string()?.to_owned());
-                    remaining -= 1;
                 }
                 Ok(ItemContent::JSON(buf))
             }
@@ -2062,7 +2080,7 @@ impl ItemContent {
             BLOCK_ITEM_ANY_REF_NUMBER => {
                 let len = decoder.read_len()? as usize;
                 let mut values = Vec::new();
-                values.try_reserve(len)?;
+                values.try_reserve(len.min(MAX_RESERVED))?;
 
                 let mut i = 0;
                 while i < len {

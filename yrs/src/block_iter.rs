@@ -253,10 +253,11 @@ impl BlockIter {
                     if item.is_countable() && !self.reached_end && len > 0 {
                         if !item.is_deleted() {
                             // we're iterating inside of a block
-                            let r = item
-                                .content
-                                .read(self.rel as usize, &mut buf[read as usize..])
-                                as u32;
+                            let r = item.content.read(
+                                self.rel as usize,
+                                &mut buf[read as usize..],
+                                encoding,
+                            ) as u32;
                             read += r;
                             len -= r;
                             if self.rel + r == item.content_len(encoding) {

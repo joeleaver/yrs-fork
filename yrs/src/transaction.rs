@@ -303,13 +303,14 @@ pub trait ReadTxn: Sized {
     /// one. What an update says of an item that has a neighbour does not tell.
     fn map_value(&self, id: &ID) -> Option<MapValue> {
         let item = self.store().blocks.get_item(id)?;
-        let map = item.parent.as_branch()?.item;
+        let parent = item.parent.as_branch()?;
+        let map = parent.item;
         Some(MapValue {
             key: item.parent_sub.clone()?,
             map_key: map.and_then(|map| map.parent_sub.clone()),
             is_last: item.right.is_none(),
             is_deleted: item.is_deleted(),
-            in_deleted: map.is_some_and(|map| map.is_deleted()),
+            in_deleted: parent.drops_content(self.store().max_nesting),
         })
     }
 
@@ -1026,6 +1027,15 @@ impl<'doc> TransactionMut<'doc> {
 
                     for ptr in branch_ptr.map.values() {
                         pending.push(ptr.clone());
+                        // An entry's earlier items are deleted already, unless an update put
+                        // something into one of several values, which cut it in two.
+                        let mut earlier = ptr.left;
+                        while let Some(item) = earlier {
+                            if !item.is_deleted() {
+                                pending.push(item);
+                            }
+                            earlier = item.left;
+                        }
                     }
                     // The first child is popped first.
                     pending[children_from..].reverse();
