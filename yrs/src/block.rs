@@ -1,10 +1,10 @@
-use crate::block_store::BlockStore;
 use crate::branch::{Branch, BranchPtr};
 use crate::doc::{DocAddr, OffsetKind};
-use crate::encoding::read::Error;
+use crate::encoding::read::{Error, MalformedKind, MAX_RESERVED};
 use crate::gc::GCCollector;
 use crate::slice::{BlockSlice, ItemSlice};
 use crate::store::Store;
+use crate::text_units::TextPlace;
 use crate::transaction::TransactionMut;
 use crate::types::text::update_current_attributes;
 use crate::types::{Attrs, TypePtr, TypeRef};
@@ -25,6 +25,8 @@ use std::ops::{Deref, DerefMut, Range};
 use std::panic;
 use std::ptr::NonNull;
 use std::sync::Arc;
+
+pub(crate) mod conflict;
 
 /// Bit flag used to identify [Item::GC].
 pub const BLOCK_GC_REF_NUMBER: u8 = 0;
@@ -97,6 +99,15 @@ impl ClientID {
         #[cfg(feature = "small-client")]
         {
             return ClientID(value as u32);
+        }
+    }
+
+    /// Creates a [ClientID] from a value read from an update.
+    pub(crate) fn decoded(value: u64) -> Result<Self, Error> {
+        if value & Self::MASK == 0 {
+            Ok(Self::new(value))
+        } else {
+            Err(Error::Malformed(MalformedKind::OutOfRange))
         }
     }
 
@@ -330,7 +341,12 @@ impl Block {
     pub(crate) fn try_squash(&mut self, other: &Block) -> bool {
         match (self, other) {
             (Block::Item(a), Block::Item(b)) => {
-                ItemPtr::from(a).try_squash(ItemPtr::from(b.as_ref()))
+                let (mut a, b) = (ItemPtr::from(a), ItemPtr::from(b.as_ref()));
+                let joins = a.can_squash(b);
+                if joins {
+                    a.squash(b);
+                }
+                joins
             }
             (Block::Skip(a), Block::Skip(b)) | (Block::GC(a), Block::GC(b)) => {
                 a.merge(b);
@@ -657,12 +673,12 @@ impl ItemPtr {
         Some(new)
     }
 
-    /// Squashes two blocks together. Returns true if it succeeded. Squashing is possible only if
-    /// blocks are of the same type, their contents are of the same type, they belong to the same
-    /// parent data structure, their IDs are sequenced directly one after another and they point to
-    /// each other as their left/right neighbors respectively.
-    pub(crate) fn try_squash(&mut self, other: ItemPtr) -> bool {
-        if self.id.client == other.id.client
+    /// Whether `other` can be made a part of this item. It is possible only if blocks are of the
+    /// same type, their contents are of the same type, they belong to the same parent data
+    /// structure, their IDs are sequenced directly one after another and they point to each other
+    /// as their left/right neighbors respectively.
+    pub(crate) fn can_squash(&self, other: ItemPtr) -> bool {
+        self.id.client == other.id.client
             && self.id.clock + self.len() == other.id.clock
             && other.origin == Some(self.last_id())
             && self.right_origin == other.right_origin
@@ -670,22 +686,22 @@ impl ItemPtr {
             && self.is_deleted() == other.is_deleted()
             && (self.redone.is_none() && other.redone.is_none())
             && (!self.info.is_linked() && !other.info.is_linked()) // linked items cannot be merged
-            && self.content.try_squash(&other.content)
-        {
-            // The squashed content is this item's followed by the other's: no need to count it
-            // again (for a string, that would be a pass over the whole merged text).
-            self.len += other.len;
-            if let Some(mut right_right) = other.right {
-                right_right.left = Some(*self);
-            }
-            if other.info.is_keep() {
-                self.info.set_keep();
-            }
-            self.right = other.right;
-            true
-        } else {
-            false
+            && self.content.can_squash(&other.content)
+    }
+
+    /// Makes `other`, of which [ItemPtr::can_squash] said that it can be, a part of this item.
+    pub(crate) fn squash(&mut self, other: ItemPtr) {
+        self.content.try_squash(&other.content);
+        // The squashed content is this item's followed by the other's: no need to count it
+        // again (for a string, that would be a pass over the whole merged text).
+        self.len += other.len;
+        if let Some(mut right_right) = other.right {
+            right_right.left = Some(*self);
         }
+        if other.info.is_keep() {
+            self.info.set_keep();
+        }
+        self.right = other.right;
     }
 
     pub(crate) fn as_branch(self) -> Option<BranchPtr> {
@@ -818,17 +834,15 @@ impl Item {
         self.origin = self.left.as_deref().map(|b: &Item| b.last_id());
         self.content = self
             .content
-            .splice(offset as usize, OffsetKind::Utf16)
+            .splice(offset as usize, OffsetKind::Utf16, self.len as usize)
             .unwrap();
         self.len -= offset;
     }
 
-    fn needs_deletion(&self, parent: BranchPtr) -> bool {
-        // delete current item if its parent was deleted
-        if let Some(item) = parent.item {
-            if item.is_deleted() {
-                return true;
-            }
+    fn needs_deletion(&self, parent: BranchPtr, max_nesting: Option<u32>) -> bool {
+        // delete current item if its parent was deleted, or may hold nothing
+        if parent.drops_content(max_nesting) {
+            return true;
         }
 
         // delete current item if it's a Map entry and it's not the right most one entry
@@ -895,7 +909,8 @@ impl Item {
         let client = self.id.client;
         let clock = self.id.clock;
         let len = self.len;
-        let content = self.content.splice(offset as usize, encoding).unwrap();
+        let content = self.content.splice(offset as usize, encoding, len as usize);
+        let content = content.unwrap();
         self.len = offset;
         Some(Box::new(Item {
             id: ID::new(client, clock + offset),
@@ -920,71 +935,6 @@ impl Item {
             (Some(left), _) => left.right != self.right, // target.left && target.left.right !== target.right
         }
     }
-
-    fn resolve_conflict(&mut self, blocks: &mut BlockStore) {
-        let parent = self.parent.as_branch().unwrap();
-
-        // set o to the first conflicting item
-        let mut o = if let Some(left) = &self.left {
-            left.right
-        } else if let Some(sub) = &self.parent_sub {
-            let mut o = parent.map.get(sub).copied();
-            while let Some(item) = o {
-                if let Some(left) = item.left {
-                    o = Some(left);
-                    continue;
-                }
-                break;
-            }
-            o
-        } else {
-            parent.start
-        };
-
-        let mut left = self.left;
-        let mut conflicting_items = HashSet::new();
-        let mut items_before_origin = HashSet::new();
-
-        // Let c in conflicting_items, b in items_before_origin
-        // ***{origin}bbbb{this}{c,b}{c,b}{o}***
-        // Note that conflicting_items is a subset of items_before_origin
-        while let Some(item) = o {
-            if self.right == Some(item) {
-                break;
-            }
-            items_before_origin.insert(item);
-            conflicting_items.insert(item);
-
-            if self.origin == item.origin {
-                // case 1
-                if item.id.client < self.id.client {
-                    left = Some(item);
-                    conflicting_items.clear();
-                } else if self.right_origin == item.right_origin {
-                    // `self` and `item` are conflicting and point to the same integration
-                    // points. The id decides which item comes first. Since `self` is to
-                    // the left of `item`, we can break here.
-                    break;
-                } // else, o might be integrated before an item that this conflicts with. If so, we will find it in the next iterations
-            } else if let Some(origin_left) =
-                item.origin.as_ref().and_then(|id| blocks.get_item(id))
-            {
-                if items_before_origin.contains(&origin_left) {
-                    // case 2
-                    if !conflicting_items.contains(&origin_left) {
-                        left = Some(item);
-                        conflicting_items.clear();
-                    }
-                } else {
-                    break;
-                }
-            } else {
-                break;
-            }
-            o = item.right;
-        }
-        self.left = left;
-    }
 }
 
 impl<'doc> TransactionMut<'doc> {
@@ -1007,13 +957,11 @@ impl<'doc> TransactionMut<'doc> {
             item.trim(offset, store);
         }
 
-        // always try to copy over parent_sub from neighbor - this way we can reuse Arc<str> instead
-        // of allocating new one every time
-        item.parent_sub = match item.left.as_ref().and_then(|left| left.parent_sub.clone()) {
-            None => item.right.as_ref().and_then(|left| left.parent_sub.clone()),
-            parent_sub => parent_sub,
+        // always copy over parent_sub from neighbor - this way we can reuse Arc<str> instead of
+        // allocating new one every time. The left one goes first, as it does for the parent.
+        if let Some(neighbor) = item.left.or(item.right) {
+            item.parent_sub = neighbor.parent_sub.clone();
         }
-        .or(item.parent_sub);
 
         let mut parent = match &item.parent {
             TypePtr::Branch(branch) => *branch,
@@ -1035,7 +983,15 @@ impl<'doc> TransactionMut<'doc> {
         };
 
         if item.detect_conflict() {
-            item.resolve_conflict(&mut store.blocks);
+            // the first conflicting item
+            let first = if let Some(left) = &item.left {
+                left.right
+            } else if let Some(sub) = &item.parent_sub {
+                self.entry_starts.first(parent, sub)
+            } else {
+                parent.start
+            };
+            item.left = conflict::find_left(&item, first, &store.blocks);
         }
 
         // reconnect left/right + update parent map/start if necessary
@@ -1045,15 +1001,7 @@ impl<'doc> TransactionMut<'doc> {
             left.right = Some(item_ptr);
         } else {
             item.right = if let Some(parent_sub) = item.parent_sub.as_ref() {
-                let mut r = parent.map.get(parent_sub).copied();
-                while let Some(right) = r {
-                    if right.left.is_some() {
-                        r = right.left;
-                    } else {
-                        break;
-                    }
-                }
-                r
+                self.entry_starts.first(parent, parent_sub)
             } else {
                 parent.start.replace(item_ptr)
             };
@@ -1092,6 +1040,10 @@ impl<'doc> TransactionMut<'doc> {
         self.insert_set.insert(item.id, item.len);
         self.store.blocks.push(Block::Item(item));
         let item = &mut *item_ptr;
+        if let ItemContent::Type(branch) = &mut item.content {
+            // an item never changes its parent, so this holds for good
+            branch.depth = parent.depth.saturating_add(1);
+        }
 
         item.integrate_content(self);
         self.add_changed_type(parent, item.parent_sub.clone());
@@ -1106,7 +1058,7 @@ impl<'doc> TransactionMut<'doc> {
             }
         }
 
-        if item.needs_deletion(parent) {
+        if item.needs_deletion(parent, self.store.max_nesting) {
             self.delete(item_ptr);
         }
 
@@ -1600,6 +1552,43 @@ impl SplittableString {
         self.content.as_str()
     }
 
+    /// Cuts off what comes after `offset`, given in `kind`. `len` is the length of the whole in
+    /// UTF-16 units. The place is looked for from the end that is nearer to it.
+    fn split_off(&mut self, offset: usize, kind: OffsetKind, len: usize) -> SplittableString {
+        let at = match kind {
+            OffsetKind::Bytes => Some(offset),
+            OffsetKind::Utf16 => {
+                let str = self.content.as_str();
+                if offset <= len / 2 {
+                    byte_after(
+                        str.char_indices().map(|(at, c)| (at + c.len_utf8(), c)),
+                        offset,
+                        0,
+                    )
+                } else {
+                    byte_after(
+                        str.char_indices().rev(),
+                        len.saturating_sub(offset),
+                        str.len(),
+                    )
+                }
+            }
+        };
+        let (left, right) = match at {
+            Some(at) => {
+                let right = self.content[at..].into();
+                self.content.truncate(at);
+                self.content.shrink_to_fit();
+                return right;
+            }
+            // in the middle of a character
+            None => split_str(&self.content, offset, kind),
+        };
+        let (left, right) = (left.as_ref().into(), right.as_ref().into());
+        *self = left;
+        right
+    }
+
     /// Maps given offset onto block offset. This means, that given an `offset` provided
     /// in given `encoding` we want the output as a UTF-16 compatible offset (required
     /// by Yjs for compatibility reasons).
@@ -1696,6 +1685,24 @@ impl Deref for SplittableString {
 /// pair. In that case - just like Yjs does - the pair is split and each half is replaced with
 /// a unicode replacement character (U+FFFD), so that the UTF-16 length of both returned parts
 /// stays exactly the same as requested.
+/// Where the first `units` UTF-16 units of `chars` end, each of which comes with where it ends
+/// itself; `start` if there are none to pass. `None` if that is within a character.
+fn byte_after(
+    chars: impl Iterator<Item = (usize, char)>,
+    mut units: usize,
+    start: usize,
+) -> Option<usize> {
+    let mut end = start;
+    for (at, c) in chars {
+        if units == 0 {
+            break;
+        }
+        units = units.checked_sub(c.len_utf16())?;
+        end = at;
+    }
+    Some(end)
+}
+
 pub(crate) fn split_str(
     str: &str,
     offset: usize,
@@ -1856,7 +1863,10 @@ impl ItemContent {
 
     /// Reads a contents of current [ItemContent] into a given `buf`, starting from provided
     /// `offset`. Returns a number of elements read this way (it cannot be longer than `buf`'s len.
-    pub fn read(&self, offset: usize, buf: &mut [Out]) -> usize {
+    ///
+    /// Elements are counted in units of `encoding`, as [Item::content_len] counts them: a
+    /// character that takes several gives itself at the first one and empty strings after it.
+    pub fn read(&self, offset: usize, buf: &mut [Out], encoding: OffsetKind) -> usize {
         if buf.is_empty() {
             0
         } else {
@@ -1873,13 +1883,7 @@ impl ItemContent {
                     j
                 }
                 ItemContent::String(v) => {
-                    let chars = v.chars().skip(offset).take(buf.len());
-                    let mut j = 0;
-                    for c in chars {
-                        buf[j] = Out::Any(Any::from(c.to_string()));
-                        j += 1;
-                    }
-                    j
+                    TextPlace::at(v.as_str(), offset, encoding).read(v.as_str(), buf, encoding)
                 }
                 ItemContent::JSON(elements) => {
                     let mut i = offset;
@@ -1920,7 +1924,7 @@ impl ItemContent {
     pub fn get_content(&self) -> Vec<Out> {
         let len = self.len_utf16() as usize;
         let mut values = vec![Out::default(); len];
-        let read = self.read(0, &mut values);
+        let read = self.read(0, &mut values, OffsetKind::Utf16);
         if read == len {
             values
         } else {
@@ -2037,13 +2041,12 @@ impl ItemContent {
         match ref_num & 0b1111 {
             BLOCK_ITEM_DELETED_REF_NUMBER => Ok(ItemContent::Deleted(decoder.read_len()?)),
             BLOCK_ITEM_JSON_REF_NUMBER => {
-                let mut remaining = decoder.read_len()? as i32;
+                let len = decoder.read_len()? as usize;
                 let mut buf = Vec::new();
-                buf.try_reserve(remaining as usize)?;
+                buf.try_reserve(len.min(MAX_RESERVED))?;
 
-                while remaining >= 0 {
+                for _ in 0..len {
                     buf.push(decoder.read_string()?.to_owned());
-                    remaining -= 1;
                 }
                 Ok(ItemContent::JSON(buf))
             }
@@ -2062,7 +2065,7 @@ impl ItemContent {
             BLOCK_ITEM_ANY_REF_NUMBER => {
                 let len = decoder.read_len()? as usize;
                 let mut values = Vec::new();
-                values.try_reserve(len)?;
+                values.try_reserve(len.min(MAX_RESERVED))?;
 
                 let mut i = 0;
                 while i < len {
@@ -2080,23 +2083,22 @@ impl ItemContent {
         }
     }
 
-    pub(crate) fn splice(&mut self, offset: usize, encoding: OffsetKind) -> Option<ItemContent> {
+    /// Cuts off what comes after `offset`, given in `encoding`. `len` is the length of the whole
+    /// as its clocks count it.
+    pub(crate) fn splice(
+        &mut self,
+        offset: usize,
+        encoding: OffsetKind,
+        len: usize,
+    ) -> Option<ItemContent> {
         match self {
             ItemContent::Any(value) => {
-                let (left, right) = value.split_at(offset);
-                let left = left.to_vec();
-                let right = right.to_vec();
-                *self = ItemContent::Any(left);
+                let right = value.split_off(offset);
+                value.shrink_to_fit();
                 Some(ItemContent::Any(right))
             }
             ItemContent::String(string) => {
-                // compute offset given in unicode code points into byte position
-                let (left, right) = split_str(&string, offset, encoding);
-                let left: SplittableString = left.as_ref().into();
-                let right: SplittableString = right.as_ref().into();
-                *self = ItemContent::String(left);
-
-                Some(ItemContent::String(right))
+                Some(ItemContent::String(string.split_off(offset, encoding, len)))
             }
             ItemContent::Deleted(len) => {
                 let right = ItemContent::Deleted(*len - offset as u32);
@@ -2104,14 +2106,23 @@ impl ItemContent {
                 Some(right)
             }
             ItemContent::JSON(value) => {
-                let (left, right) = value.split_at(offset);
-                let left = left.to_vec();
-                let right = right.to_vec();
-                *self = ItemContent::JSON(left);
+                let right = value.split_off(offset);
+                value.shrink_to_fit();
                 Some(ItemContent::JSON(right))
             }
             _ => None,
         }
+    }
+
+    /// Whether [ItemContent::try_squash] puts `other` behind this.
+    pub(crate) fn can_squash(&self, other: &Self) -> bool {
+        matches!(
+            (self, other),
+            (ItemContent::Any(_), ItemContent::Any(_))
+                | (ItemContent::Deleted(_), ItemContent::Deleted(_))
+                | (ItemContent::JSON(_), ItemContent::JSON(_))
+                | (ItemContent::String(_), ItemContent::String(_))
+        )
     }
 
     /// Tries to squash two item content structures together.
@@ -2504,6 +2515,18 @@ mod test {
 
         assert_eq!(s.len_utf8(), 60, "wrong byte length");
         assert_eq!(s.len_utf16(), 29, "wrong UTF-16 length");
+    }
+
+    #[test]
+    fn splittable_string_split_off() {
+        let text = "Zażółć😀ありが";
+        let units: Vec<u16> = text.encode_utf16().collect();
+        for offset in 1..units.len() {
+            let mut left = SplittableString::from(text);
+            let right = left.split_off(offset, OffsetKind::Utf16, units.len());
+            assert_eq!(left.as_str(), String::from_utf16_lossy(&units[..offset]));
+            assert_eq!(right.as_str(), String::from_utf16_lossy(&units[offset..]));
+        }
     }
 
     #[test]

@@ -1,8 +1,9 @@
-use crate::block::{Block, Item, ItemContent, ItemPtr, Prelim};
+use crate::block::{Item, ItemContent, ItemPtr, Prelim};
 use crate::branch::BranchPtr;
+use crate::text_units::TextPlace;
 use crate::transaction::{ReadTxn, TransactionMut};
 use crate::types::TypePtr;
-use crate::{Out, ID};
+use crate::{OffsetKind, Out, ID};
 
 /// Struct used for iterating over the sequence of item's values with respect to a potential
 /// [Move] markers that may change their order.
@@ -13,6 +14,9 @@ pub(crate) struct BlockIter {
     rel: u32,
     next_item: Option<ItemPtr>,
     reached_end: bool,
+    /// Where the unit `rel` of a text is, from when it was last read: the text's item, the unit
+    /// and its place.
+    text: Option<(ItemPtr, u32, TextPlace)>,
 }
 
 impl BlockIter {
@@ -25,6 +29,7 @@ impl BlockIter {
             reached_end,
             index: 0,
             rel: 0,
+            text: None,
         }
     }
 
@@ -184,6 +189,7 @@ impl BlockIter {
     }
 
     pub fn delete(&mut self, txn: &mut TransactionMut, mut len: u32) {
+        self.text = None;
         let mut item = self.next_item;
         if self.index + len > self.branch.content_len() {
             panic!("Length exceeded");
@@ -238,6 +244,21 @@ impl BlockIter {
         self.next_item = item;
     }
 
+    /// Reads elements of `item` from `rel` on.
+    fn read_item(&mut self, item: ItemPtr, buf: &mut [Out], encoding: OffsetKind) -> u32 {
+        let ItemContent::String(text) = &item.content else {
+            return item.content.read(self.rel as usize, buf, encoding) as u32;
+        };
+        let text = text.as_str();
+        let mut place = match self.text {
+            Some((at, rel, place)) if at == item && rel == self.rel => place,
+            _ => TextPlace::at(text, self.rel as usize, encoding),
+        };
+        let read = place.read(text, buf, encoding) as u32;
+        self.text = Some((item, self.rel + read, place));
+        read
+    }
+
     pub(crate) fn slice<T: ReadTxn>(&mut self, txn: &T, buf: &mut [Out]) -> u32 {
         let mut len = buf.len() as u32;
         if self.index + len > self.branch.content_len() {
@@ -253,10 +274,7 @@ impl BlockIter {
                     if item.is_countable() && !self.reached_end && len > 0 {
                         if !item.is_deleted() {
                             // we're iterating inside of a block
-                            let r = item
-                                .content
-                                .read(self.rel as usize, &mut buf[read as usize..])
-                                as u32;
+                            let r = self.read_item(item, &mut buf[read as usize..], encoding);
                             read += r;
                             len -= r;
                             if self.rel + r == item.content_len(encoding) {
@@ -296,6 +314,7 @@ impl BlockIter {
     }
 
     fn split_rel(&mut self, txn: &mut TransactionMut) {
+        self.text = None;
         if self.rel > 0 {
             if let Some(ptr) = self.next_item {
                 let mut item_id = ptr.id().clone();

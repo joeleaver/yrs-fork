@@ -1,6 +1,5 @@
 use crate::block::{Block, BlockRange, BlockRef, ClientID, ItemPtr, ID};
 use crate::slice::ItemSlice;
-use crate::types::TypePtr;
 use crate::update::BlockSet;
 use crate::utils::client_hasher::ClientHasher;
 use crate::*;
@@ -8,19 +7,16 @@ use std::cell::UnsafeCell;
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
-use std::ops::{Index, Range, RangeInclusive};
+use std::ops::Index;
 use std::vec::Vec;
+
+mod squash;
 
 /// A resizable list of blocks inserted by a single client.
 #[repr(transparent)]
 #[derive(Default)]
 pub(crate) struct ClientBlockList {
     inner: Vec<UnsafeCell<Block>>,
-}
-
-struct SquashBlockRange {
-    range: Range<usize>,
-    gc_block: bool,
 }
 
 unsafe impl Send for ClientBlockList {}
@@ -102,157 +98,6 @@ impl ClientBlockList {
     pub fn iter(&self) -> ClientBlockListIter<'_> {
         ClientBlockListIter(self.inner.iter())
     }
-
-    /// Attempts to squash multiple blocks within the given range of indices.
-    /// For each block in the `indices_range`, it will check if the block can be squashed with its left neighbor.
-    /// If consecutive blocks are squashable, they are tracked in a range and processed in bulk to compact
-    /// the list efficiently. The function supports both GC and Block cells.
-    ///
-    /// - For GC blocks: If blocks are consecutive, the range is extended and squashing is deferred until
-    ///   all squashable blocks are identified.
-    ///
-    /// - For Block cells: The function attempts to squash the contents of the right block into the left block.
-    ///   If successful, it tracks the blocks to be removed and rewires references in the parent node if necessary.
-    ///   Block cells currently don't support range compaction due to the complexity of squashing Blocks.
-    ///
-    /// The function processes all blocks in reverse order (from the end of the range to the start),
-    /// compacts the list by removing squashed blocks, and updates references for any parent-child relationships
-    /// affected by the squashing.
-    ///
-    /// # Arguments
-    /// * `indices_range` - A range of indices, where each index represents a block in the list to be examined
-    ///   for squashing. The range must be non-empty (`start` must be <= `end`).
-    ///
-    /// # Panics
-    /// * Panics if `indices_range.start()` is greater than `indices_range.end()`.
-    ///
-    pub(crate) fn squash_left_range_compaction(&mut self, indices_range: RangeInclusive<usize>) {
-        assert!(indices_range.start() <= indices_range.end());
-        let mut squash_intervals: Vec<SquashBlockRange> = Vec::new();
-
-        for right_index in indices_range.rev() {
-            let (l, r) = self.inner.split_at_mut(right_index);
-            let left = unsafe { &mut *l[l.len() - 1].get() };
-            let right = unsafe { &mut *r[0].get() };
-
-            match (left, right) {
-                (Block::GC(_), Block::GC(_)) => {
-                    let mut extended = false;
-                    match squash_intervals.last_mut() {
-                        Some(last_range) if last_range.gc_block => {
-                            // Extend if consecutive
-                            if last_range.range.start - 1 == right_index {
-                                last_range.range.start = right_index;
-                                extended = true;
-                            }
-                        }
-                        _ => {}
-                    }
-
-                    if !extended {
-                        // Add new range if no consecutive block found
-                        squash_intervals.push(SquashBlockRange {
-                            range: Range {
-                                start: right_index,
-                                end: right_index,
-                            },
-                            gc_block: true,
-                        });
-                    }
-                }
-                (Block::Item(left), Block::Item(right)) => {
-                    let mut left = ItemPtr::from(left);
-                    let right = ItemPtr::from(right);
-                    if left.try_squash(right) {
-                        // Merge right into left Blocks one by one.
-                        squash_intervals.push(SquashBlockRange {
-                            range: Range {
-                                start: right_index,
-                                end: right_index,
-                            },
-                            gc_block: false,
-                        });
-                    }
-                }
-                _ => { /* cannot squash incompatible types */ }
-            }
-        }
-
-        for squash_range in &squash_intervals {
-            let start_idx = squash_range.range.start;
-            let end_idx = squash_range.range.end;
-            assert!(start_idx <= end_idx);
-
-            let (left_slice, right_slice) = self.inner.split_at_mut(end_idx);
-
-            // The start_idx - 1 element is the one want to squash into.
-            let left = unsafe { &mut *left_slice[start_idx - 1].get() };
-            let right = unsafe { &*right_slice[0].get() };
-
-            match (left, right) {
-                (Block::GC(left), Block::GC(right)) => {
-                    left.len = right.clock - left.clock + right.len;
-                }
-                (Block::Item(left), Block::Item(right)) => {
-                    let left = ItemPtr::from(left);
-                    let right = ItemPtr::from(right.as_ref());
-                    if let Some(key) = right.parent_sub.as_deref() {
-                        if let TypePtr::Branch(mut parent) = right.parent {
-                            if let Some(e) = parent.map.get_mut(key) {
-                                if right == *e {
-                                    *e = ItemPtr::from(left);
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => { /* cannot squash incompatible types */ }
-            }
-
-            // Finally, remove the BlockCells in bulk.
-            self.inner.drain(start_idx..=end_idx);
-        }
-    }
-
-    /// Attempts to squash block at a given `index` with a corresponding block on its left side.
-    /// If this succeeds, block under a given `index` will be removed, and its contents will be
-    /// squashed into its left neighbor. In such case a squash result will be returned in order to
-    /// later on rewire left/right neighbor changes that may have occurred as a result of squashing
-    /// and block removal.
-    pub(crate) fn squash_left(&mut self, pos: usize) -> usize {
-        let mut right = unsafe { &mut *self.inner[pos].get() };
-        let mut i = pos;
-        while i > 0 {
-            let left = unsafe { &mut *self.inner[i - 1].get() };
-            if left.is_deleted() == right.is_deleted()
-                && left.same_type(right)
-                && left.try_squash(right)
-            {
-                // update parent's map entry if necessary
-                if let Block::Item(right) = right {
-                    if let Some(parent_sub) = &right.parent_sub {
-                        if let Some(mut parent) = right.parent.as_branch().copied() {
-                            let e = parent.map.get_mut(parent_sub).unwrap();
-                            if &**e == &**right {
-                                *e = left.as_item().unwrap(); // already confirmed they're the same_type
-                            }
-                        }
-                    }
-                }
-            } else {
-                break;
-            }
-
-            i -= 1;
-            right = left;
-        }
-
-        let merged = pos - i;
-        if merged > 0 {
-            self.inner.drain(i + 1..=pos);
-        }
-        merged
-    }
 }
 
 impl Index<usize> for ClientBlockList {
@@ -316,6 +161,7 @@ impl BlockStore {
                         let clock_start = block.clock_start();
                         let mut index = list.find_index(clock_start).unwrap();
                         let skip = unsafe { &*list.inner[index].get() };
+                        debug_assert!(skip.is_skip() && skip.next_clock() >= block.next_clock());
                         let diff_start = clock_start - skip.clock_start();
                         let diff_end = skip.next_clock() - block.next_clock();
                         if diff_start > 0 {

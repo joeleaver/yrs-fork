@@ -647,6 +647,7 @@ pub mod sync;
 mod test_utils;
 #[cfg(test)]
 mod tests;
+mod text_units;
 mod transact;
 pub mod undo;
 

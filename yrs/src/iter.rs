@@ -1,5 +1,6 @@
 use crate::block::{ItemContent, ItemPtr};
 use crate::slice::ItemSlice;
+use crate::OffsetKind;
 use crate::{Assoc, Out, ReadTxn, StickyIndex};
 use smallvec::{smallvec, SmallVec};
 use std::ops::Deref;
@@ -269,7 +270,9 @@ where
                     let item = slice.ptr.deref();
                     if !item.is_deleted() {
                         let mut buf = [Out::default()];
-                        let read = item.content.read(slice.start as usize, &mut buf);
+                        let read =
+                            item.content
+                                .read(slice.start as usize, &mut buf, OffsetKind::Utf16);
                         if read != 0 {
                             slice.start += read as u32;
                             return Some(std::mem::take(&mut buf[0]));
