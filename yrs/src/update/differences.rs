@@ -1,4 +1,4 @@
-//! Whether an update says of a client's blocks what a document has of them.
+//! Whether an update says of the blocks a document has what that has of them.
 
 use super::Update;
 use crate::any::{Any, Number};
@@ -6,88 +6,84 @@ use crate::block::{Block, ClientID, Item, ItemContent, ID};
 use crate::block_store::ClientBlockList;
 use crate::transaction::ReadTxn;
 use crate::types::TypePtr;
-use std::ops::Range;
+use crate::IdSet;
+use std::collections::VecDeque;
 use std::str::EncodeUtf16;
 
+/// What an update says otherwise than a document of the ids both have.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Differences {
+    /// The first id with another content in the update, or another place. Two replicas that
+    /// wrote under one client id make such blocks. Applying the update does not show them: a
+    /// document keeps the block it has.
+    pub other: Option<ID>,
+    /// What the document has and the update holds without content: it was deleted where the
+    /// update comes from. The update need not have that in its delete set.
+    pub gone: IdSet,
+}
+
 impl Update {
-    /// Whether this update holds other blocks of `client` than the document of `txn` has at the
-    /// same clocks: another content, or another place. Two replicas that wrote under one client
-    /// id make such blocks. Applying the update does not show them: a document keeps the block it
-    /// has.
-    ///
-    /// What the document has no more of a block (its content was deleted, or it was collected),
-    /// and clocks that only one of the two has, are no difference. Neither is a block that the
-    /// update has as deleted, if it deletes it too.
-    pub fn differs_from<T: ReadTxn>(&self, txn: &T, client: ClientID) -> bool {
-        let (Some(theirs), Some(ours)) = (
-            self.blocks.clients.get(&client),
-            txn.store().blocks.get_client(&client),
-        ) else {
-            return false;
-        };
-        let deleted = self.deleted(client);
-        let mut our = Reader::default();
-        let mut index = 0;
-        for block in theirs {
-            let (mut clock, last) = block.clock_range();
-            if block.is_skip() || block.len() == 0 {
-                continue;
-            }
-            let mut their = Reader::default();
-            while clock <= last {
-                index = match at(ours, index, clock) {
-                    Some(index) => index,
-                    None => break,
-                };
-                let own = &ours[index];
-                let end = own.clock_range().1.min(last);
-                let differs = match (own, block) {
-                    (Block::Item(own), Block::Item(block)) => {
-                        !is_gone(own) && {
-                            if is_gone(block) {
-                                !covers(&deleted, clock, end)
-                            } else {
-                                let len = end - clock + 1;
-                                !same_place(own, block, clock)
-                                    || !same_content(
-                                        (own, &mut our),
-                                        (block, &mut their),
-                                        clock,
-                                        len,
-                                    )
-                            }
-                        }
-                    }
-                    (Block::Item(own), Block::GC(_)) => {
-                        !is_gone(own) && !covers(&deleted, clock, end)
-                    }
-                    _ => false,
-                };
-                if differs {
-                    return true;
-                }
-                match end.checked_add(1) {
-                    Some(next) => clock = next,
-                    None => return false,
-                }
+    /// Compares the blocks this update holds with those the document of `txn` has at the same
+    /// clocks. What the document has no more (its content was deleted, or it was collected),
+    /// and ids that only one of the two has, are no difference.
+    pub fn differences<T: ReadTxn>(&self, txn: &T) -> Differences {
+        let mut found = Differences::default();
+        let store = &txn.store().blocks;
+        for (client, theirs) in self.blocks.clients.iter() {
+            if let Some(ours) = store.get_client(client) {
+                compare(*client, theirs, ours, &mut found);
             }
         }
-        false
+        found
     }
 
-    /// The clocks of `client` that this deletes, in ascending ranges that do not touch.
-    fn deleted(&self, client: ClientID) -> Vec<Range<u32>> {
-        let ranges = self.delete_set.get(&client).into_iter();
-        ranges
-            .flat_map(|ranges| ranges.iter().map(|(range, _)| range.clone()))
-            .collect()
+    /// Deletes `ids` as well.
+    pub fn delete(&mut self, ids: IdSet) {
+        self.delete_set.merge_with(ids);
     }
 }
 
-/// Whether `ranges` has all of the clocks from `first` to `last`.
-fn covers(ranges: &[Range<u32>], first: u32, last: u32) -> bool {
-    let after = ranges.partition_point(|range| range.start <= first);
-    after > 0 && last < ranges[after - 1].end
+fn compare(
+    client: ClientID,
+    theirs: &VecDeque<Block>,
+    ours: &ClientBlockList,
+    found: &mut Differences,
+) {
+    let mut our = Reader::default();
+    let mut index = 0;
+    for block in theirs {
+        if block.is_skip() || block.len() == 0 {
+            continue;
+        }
+        let (mut clock, last) = block.clock_range();
+        let mut their = Reader::default();
+        while clock <= last {
+            index = match at(ours, index, clock) {
+                Some(index) => index,
+                None => break,
+            };
+            let end = ours[index].clock_range().1.min(last);
+            let len = end - clock + 1;
+            if let Block::Item(own) = &ours[index] {
+                match block {
+                    _ if is_gone(own) => {}
+                    Block::Item(block) if !is_gone(block) => {
+                        let same = same_place(own, block, clock)
+                            && same_content((own, &mut our), (block, &mut their), clock, len);
+                        if !same && found.other.is_none() {
+                            found.other = Some(ID::new(client, clock));
+                        }
+                    }
+                    _ if own.is_deleted() => {}
+                    _ => found.gone.insert(ID::new(client, clock), len),
+                }
+            }
+            match end.checked_add(1) {
+                Some(next) => clock = next,
+                None => return,
+            }
+        }
+    }
 }
 
 /// The index of the block with `clock`, which is likely the one at `near` or the next.
@@ -136,15 +132,16 @@ struct Reader<'a>(Option<(ID, u32, EncodeUtf16<'a>)>);
 impl<'a> Reader<'a> {
     /// The units of `text`, which `item` has, from the one with `clock` on.
     fn units(&mut self, item: &Item, text: &'a str, clock: u32) -> &mut EncodeUtf16<'a> {
-        let there = matches!(&self.0, Some((id, next, _)) if *id == item.id && *next == clock);
-        if !there {
-            let mut units = text.encode_utf16();
-            if let Some(before) = (clock - item.id.clock).checked_sub(1) {
-                units.nth(before as usize);
-            }
-            self.0 = Some((item.id, clock, units));
+        let behind = matches!(&self.0, Some((id, next, _)) if *id == item.id && *next <= clock);
+        if !behind {
+            self.0 = Some((item.id, item.id.clock, text.encode_utf16()));
         }
-        &mut self.0.as_mut().unwrap().2
+        let (_, next, units) = self.0.as_mut().unwrap();
+        if let Some(between) = (clock - *next).checked_sub(1) {
+            units.nth(between as usize);
+        }
+        *next = clock;
+        units
     }
 
     fn passed(&mut self, len: u32) {

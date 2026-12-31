@@ -21,6 +21,7 @@ use std::hash::BuildHasherDefault;
 use std::sync::Arc;
 
 mod differences;
+pub use differences::Differences;
 
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct BlockSet {

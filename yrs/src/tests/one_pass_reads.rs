@@ -4,7 +4,7 @@ use crate::types::text::YChange;
 use crate::types::{Attrs, Delta};
 use crate::updates::decoder::Decode;
 use crate::{
-    Any, ClientID, Doc, GetString, IdSet, Observable, OffsetKind, Options, ReadTxn, StateVector,
+    Any, ClientID, Differences, Doc, GetString, IdSet, Observable, OffsetKind, Options, ReadTxn, StateVector,
     Text, TextRef, Transact, Update, ID,
 };
 use std::sync::{Arc, Mutex};
@@ -56,19 +56,32 @@ fn typed_letters_are_joined() {
 }
 
 #[test]
-fn an_update_differs_from_other_content_under_the_same_id() {
+fn an_update_is_compared_with_what_a_document_has() {
     let (ours, text) = doc(1);
     text.insert(&mut ours.transact_mut(), 0, "same");
     let (theirs, text) = doc(1);
     text.insert(&mut theirs.transact_mut(), 0, "same and more");
     let (others, text) = doc(1);
     text.insert(&mut others.transact_mut(), 0, "other");
-    let differs = |doc: &Doc| {
+    let compared = |doc: &Doc| {
         let update = Update::decode_v1(&state(doc)).unwrap();
-        update.differs_from(&ours.transact(), ClientID::new(1))
+        update.differences(&ours.transact())
     };
-    assert!(!differs(&ours) && !differs(&theirs));
-    assert!(differs(&others));
+    assert_eq!(compared(&ours), Differences::default());
+    assert_eq!(compared(&theirs), Differences::default());
+    assert_eq!(compared(&others).other, Some(ID::new(ClientID::new(1), 0)));
+    // half of the text is gone in one of them
+    let (deleted, text) = doc(2);
+    apply(&deleted, &state(&ours));
+    text.remove_range(&mut deleted.transact_mut(), 1, 2);
+    let mut gone = IdSet::new();
+    gone.insert(ID::new(ClientID::new(1), 1), 2);
+    let found = compared(&deleted);
+    assert_eq!((found.other, &found.gone), (None, &gone));
+    let mut update = Update::new();
+    update.delete(found.gone);
+    ours.transact_mut().apply_update(update).unwrap();
+    assert_eq!(state(&ours), state(&deleted));
 }
 
 #[test]

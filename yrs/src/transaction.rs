@@ -1,4 +1,4 @@
-use crate::block::conflict::EntryStarts;
+use crate::block::conflict::Conflicts;
 use crate::block::{BlockRange, ClientID, Item, ItemContent, ItemPosition, ItemPtr, Prelim, ID};
 use crate::branch::{Branch, BranchPtr};
 use crate::doc::DocAddr;
@@ -711,8 +711,8 @@ pub struct TransactionMut<'doc> {
     pub(crate) changed_parent_types: Vec<BranchPtr>,
     pub(crate) subdocs: Option<Box<Subdocs>>,
     pub(crate) origin: Option<Origin>,
-    /// The first value of map entries that have many.
-    pub(crate) entry_starts: EntryStarts,
+    /// What was found out about the lists that items were put in.
+    pub(crate) conflicts: Conflicts,
     doc: Doc,
     local: bool,
     committed: bool,
@@ -762,7 +762,7 @@ impl<'doc> TransactionMut<'doc> {
             changed: HashMap::default(),
             changed_parent_types: Vec::default(),
             subdocs: None,
-            entry_starts: EntryStarts::default(),
+            conflicts: Conflicts::default(),
             local: true,
             committed: false,
             needs_cleanup: false,
@@ -1372,6 +1372,8 @@ impl<'doc> TransactionMut<'doc> {
             events.emit_after_transaction(self);
             self.store.events = Some(events);
         }
+
+        self.conflicts.clear(&mut self.store.blocks);
 
         // 5. try GC delete set
         if !self.store.skip_gc {

@@ -27,6 +27,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 
 pub(crate) mod conflict;
+mod order;
 
 /// Bit flag used to identify [Item::GC].
 pub const BLOCK_GC_REF_NUMBER: u8 = 0;
@@ -987,11 +988,12 @@ impl<'doc> TransactionMut<'doc> {
             let first = if let Some(left) = &item.left {
                 left.right
             } else if let Some(sub) = &item.parent_sub {
-                self.entry_starts.first(parent, sub)
+                self.conflicts.starts.first(parent, sub)
             } else {
                 parent.start
             };
-            item.left = conflict::find_left(&item, first, &store.blocks);
+            let blocks = &mut store.blocks;
+            item.left = self.conflicts.find_left(&item, first, parent, blocks);
         }
 
         // reconnect left/right + update parent map/start if necessary
@@ -1001,7 +1003,7 @@ impl<'doc> TransactionMut<'doc> {
             left.right = Some(item_ptr);
         } else {
             item.right = if let Some(parent_sub) = item.parent_sub.as_ref() {
-                self.entry_starts.first(parent, parent_sub)
+                self.conflicts.starts.first(parent, parent_sub)
             } else {
                 parent.start.replace(item_ptr)
             };
@@ -1023,6 +1025,8 @@ impl<'doc> TransactionMut<'doc> {
                 self.delete(left);
             }
         }
+
+        self.conflicts.inserted(item_ptr, &mut self.store.blocks);
 
         if item.parent_sub.is_none() && !item.is_deleted() {
             if item.is_countable() {

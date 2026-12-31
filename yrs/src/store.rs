@@ -312,10 +312,12 @@ impl Store {
         }
 
         let mut index = None;
+        let mut splits = [None, None];
         let mut ptr = if slice.adjacent_left() {
             slice.ptr
         } else {
             let mut i = blocks.find_index(id.clock).unwrap();
+            let left = slice.ptr;
             if let Some(new) = slice.ptr.splice(slice.start, OffsetKind::Utf16) {
                 if let Some(source) = links.clone() {
                     let dest = self
@@ -324,6 +326,7 @@ impl Store {
                         .or_default();
                     dest.extend(source);
                 }
+                splits[0] = Some((left, ItemPtr::from(new.as_ref())));
                 blocks.insert(i + 1, Block::Item(new));
                 i += 1;
                 //todo: txn merge blocks insert?
@@ -350,8 +353,12 @@ impl Store {
                     .or_default();
                 dest.extend(source);
             }
+            splits[1] = Some((ptr, ItemPtr::from(new.as_ref())));
             blocks.insert(i + 1, Block::Item(new));
             //todo: txn merge blocks insert?
+        }
+        for (left, right) in splits.iter().flatten() {
+            self.blocks.note_split(*left, *right);
         }
 
         ptr

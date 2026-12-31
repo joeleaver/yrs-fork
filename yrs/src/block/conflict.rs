@@ -1,19 +1,135 @@
 //! Where an item goes among others that were put at the same place at the same time.
 
+use super::order::Order;
 use super::{Item, ItemPtr};
 use crate::block_store::BlockStore;
 use crate::branch::BranchPtr;
+use crate::types::TypePtr;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
-/// Finds the item that `item` goes to the right of. `first` is the first one that may conflict
-/// with it.
-pub(super) fn find_left(
+/// How many items a search passes before it asks for the order of the list, and how many the
+/// searches in one list pass before it is worth making. The tests want it made at once.
+const SHORT: usize = if cfg!(test) { 1 } else { 64 };
+const WORTH_AN_ORDER: usize = if cfg!(test) { 4 } else { 4096 };
+
+/// What searches in a transaction found out about the lists they were in.
+///
+/// Items are added to a list and split, but none goes away before the transaction is cleaned
+/// up.
+#[derive(Default)]
+pub(crate) struct Conflicts {
+    /// The first value of map entries that have many.
+    pub(crate) starts: EntryStarts,
+    lists: HashMap<(BranchPtr, Option<Arc<str>>), List>,
+    has_order: bool,
+    /// How many searches an order answered.
+    #[cfg(test)]
+    pub(crate) asked: usize,
+}
+
+#[derive(Default)]
+struct List {
+    /// How many items searches passed.
+    passed: usize,
+    order: Option<Order>,
+}
+
+impl Conflicts {
+    /// Finds the item that `item` goes to the right of, in `parent`. `first` is the first one
+    /// that may conflict with it.
+    pub(super) fn find_left(
+        &mut self,
+        item: &Item,
+        first: Option<ItemPtr>,
+        parent: BranchPtr,
+        blocks: &mut BlockStore,
+    ) -> Option<ItemPtr> {
+        if let Some(left) = find_left(item, first, blocks, SHORT).0 {
+            return left;
+        }
+        self.note_splits(blocks);
+        let list = self.lists.entry((parent, item.parent_sub.clone()));
+        let list = list.or_default();
+        if let (Some(first), true) = (first, list.passed >= WORTH_AN_ORDER) {
+            let order = list.order.get_or_insert_with(|| Order::new(first, blocks));
+            self.has_order = true;
+            blocks.splits.get_or_insert_with(Vec::new);
+            if let Some(left) = order.find_left(item, first, blocks) {
+                #[cfg(test)]
+                {
+                    let (searched, _) = find_left(item, Some(first), blocks, usize::MAX);
+                    assert_eq!(searched, Some(left));
+                    self.asked += 1;
+                }
+                return left;
+            }
+        }
+        let (left, passed) = find_left(item, first, blocks, usize::MAX);
+        list.passed += passed;
+        left.unwrap_or(item.left)
+    }
+
+    /// To be called when `item` is where it goes.
+    pub(super) fn inserted(&mut self, item: ItemPtr, blocks: &mut BlockStore) {
+        if !self.has_order {
+            return;
+        }
+        // It may be next to a piece of an item that was split.
+        self.note_splits(blocks);
+        if let Some(order) = self.order_of(item) {
+            order.insert(item, item.left);
+            order.count(item, blocks);
+        }
+    }
+
+    fn note_splits(&mut self, blocks: &mut BlockStore) {
+        let Some(splits) = &mut blocks.splits else {
+            return;
+        };
+        let splits = std::mem::take(splits);
+        // An item can be split more than once: all pieces have to be known before the origins
+        // that are in them are looked for.
+        for &(left, right) in &splits {
+            if let Some(order) = self.order_of(left) {
+                order.was_split(left, right);
+            }
+        }
+        for (_, right) in splits {
+            if let Some(order) = self.order_of(right) {
+                order.count(right, blocks);
+            }
+        }
+    }
+
+    fn order_of(&mut self, item: ItemPtr) -> Option<&mut Order> {
+        let TypePtr::Branch(parent) = item.parent else {
+            return None;
+        };
+        let list = self.lists.get_mut(&(parent, item.parent_sub.clone()))?;
+        list.order.as_mut()
+    }
+
+    /// Forgets all: to be called before items are taken away or joined.
+    pub(crate) fn clear(&mut self, blocks: &mut BlockStore) {
+        self.starts.0.clear();
+        self.lists.clear();
+        self.has_order = false;
+        blocks.splits = None;
+    }
+}
+
+/// Finds the item that `item` goes to the right of, and says how many it passed. `first` is the
+/// first one that may conflict with it. Without an answer if that would pass more than `limit`.
+///
+/// [`Order::find_left`] gives the same answer.
+fn find_left(
     item: &Item,
     first: Option<ItemPtr>,
     blocks: &BlockStore,
-) -> Option<ItemPtr> {
+    limit: usize,
+) -> (Option<Option<ItemPtr>>, usize) {
     let mut left = item.left;
     let mut passed = Passed::new(first);
     // Of the items that were passed, those from this one on are in conflict with `item`.
@@ -28,6 +144,9 @@ pub(super) fn find_left(
     while let Some(other) = o {
         if item.right == Some(other) {
             break;
+        }
+        if index == limit {
+            return (None, index);
         }
         if item.origin == other.origin {
             // case 1
@@ -63,7 +182,7 @@ pub(super) fn find_left(
         index += 1;
         o = other.right;
     }
-    left
+    (Some(left), index)
 }
 
 /// The items that were passed, by the order they were passed in. Most searches never ask for
@@ -92,14 +211,14 @@ impl Passed {
     }
 }
 
-fn address(item: ItemPtr) -> usize {
+pub(super) fn address(item: ItemPtr) -> usize {
     let item: &Item = &item;
     item as *const Item as usize
 }
 
 /// Hashes the address of an item, which only has to be spread.
 #[derive(Default)]
-struct AddressHasher(u64);
+pub(super) struct AddressHasher(u64);
 
 impl Hasher for AddressHasher {
     fn finish(&self) -> u64 {
@@ -143,10 +262,5 @@ impl EntryStarts {
             *known = left;
         }
         Some(*known)
-    }
-
-    /// Forgets all: to be called before items are taken away.
-    pub(crate) fn clear(&mut self) {
-        self.0.clear();
     }
 }

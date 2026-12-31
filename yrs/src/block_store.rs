@@ -126,6 +126,8 @@ impl<'a> Iterator for ClientBlockListIter<'a> {
 pub(crate) struct BlockStore {
     clients: HashMap<ClientID, ClientBlockList, BuildHasherDefault<ClientHasher>>,
     pub(crate) skips: IdSet,
+    /// The two parts of each item that was split, while a transaction asks for them.
+    pub(crate) splits: Option<Vec<(ItemPtr, ItemPtr)>>,
 }
 
 pub(crate) type Iter<'a> = std::collections::hash_map::Iter<'a, ClientID, ClientBlockList>;
@@ -312,8 +314,15 @@ impl BlockStore {
         let mut right = block.splice(offset, encoding)?;
         let right_ptr = ItemPtr::from(&mut right);
         blocks.insert(index + 1, right.into());
+        self.note_split(block, right_ptr);
 
         Some(right_ptr)
+    }
+
+    pub(crate) fn note_split(&mut self, left: ItemPtr, right: ItemPtr) {
+        if let Some(splits) = &mut self.splits {
+            splits.push((left, right));
+        }
     }
 
     pub(crate) fn split_block_inner(&mut self, block: ItemPtr, offset: u32) -> Option<ItemPtr> {
