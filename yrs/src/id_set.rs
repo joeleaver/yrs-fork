@@ -1,6 +1,6 @@
 use crate::block::{BlockRange, ClientID, ID};
 use crate::block_store::BlockStore;
-use crate::encoding::read::Error;
+use crate::encoding::read::{Error, MalformedKind};
 use crate::ids::{BlockSliceIter, IdMapInner, IdRanges};
 use crate::iter::TxnIterator;
 use crate::slice::BlockSlice;
@@ -27,7 +27,10 @@ impl Decode for Range<u32> {
     fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, Error> {
         let clock = decoder.read_ds_clock()?;
         let len = decoder.read_ds_len()?;
-        Ok(clock..(clock + len))
+        let end = clock
+            .checked_add(len)
+            .ok_or(Error::Malformed(MalformedKind::OutOfRange))?;
+        Ok(clock..end)
     }
 }
 
@@ -97,8 +100,18 @@ impl Decode for IdRanges<()> {
         // decoder, so growth is bounded by the actual input length and it keeps its inline buffer
         // for the common small case. (State vector / block decoding use `try_reserve` directly.)
         let mut ranges = SmallVec::new();
+        let mut is_canonical = true;
         for _ in 0..len {
-            ranges.push((Range::decode(decoder)?, ()));
+            let range = Range::decode(decoder)?;
+            let apart = |last: &(Range<u32>, ())| last.0.end < range.start;
+            is_canonical &= !range.is_empty() && ranges.last().is_none_or(apart);
+            ranges.push((range, ()));
+        }
+        if !is_canonical {
+            ranges.sort_unstable_by_key(|(range, _)| range.start);
+            return Ok(IdRanges::from_ranges(
+                ranges.into_iter().map(|(range, _)| range),
+            ));
         }
         Ok(IdRanges::from_raw(ranges))
     }
@@ -361,7 +374,9 @@ impl Decode for IdSet {
             decoder.reset_ds_cur_val();
             let client: u64 = decoder.read_var()?;
             let range = IdRange::decode(decoder)?;
-            set.0.clients_mut().insert(ClientID::new(client), range);
+            set.0
+                .clients_mut()
+                .insert(ClientID::decoded(client)?, range);
             i += 1;
         }
         Ok(set)
@@ -476,25 +491,7 @@ impl DeleteSet for IdSet {
         // try to merge deleted / gc'd items
         for (&client, range) in self.0.iter() {
             let blocks = store.blocks.get_client_blocks_mut(client);
-            for (r, _) in range.iter().rev() {
-                // start with merging the item next to the last deleted item
-                let mut si =
-                    (blocks.len() - 1).min(1 + blocks.find_index(r.end - 1).unwrap_or_default());
-                let mut block = &blocks[si];
-
-                let mut valid_range = usize::MAX..usize::MIN;
-
-                while si > 0 && block.clock_start() >= r.start {
-                    valid_range.start = valid_range.start.min(si);
-                    valid_range.end = valid_range.end.max(si);
-                    si -= 1;
-                    block = &blocks[si];
-                }
-
-                if valid_range.start != usize::MAX && valid_range.end != usize::MIN {
-                    blocks.squash_left_range_compaction(valid_range.start..=valid_range.end);
-                }
-            }
+            blocks.squash_ranges(range);
         }
     }
 

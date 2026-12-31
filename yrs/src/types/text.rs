@@ -427,6 +427,52 @@ pub trait Text: AsRef<Branch> + Sized {
         asm.finish()
     }
 
+    /// As [Text::diff], but `None` if the chunks together have more attributes than `limit` gives
+    /// for so many chunks. Each chunk lists all of its attributes.
+    fn diff_within<T, D, F, L>(
+        &self,
+        _txn: &T,
+        compute_ychange: F,
+        limit: L,
+    ) -> Option<Vec<Diff<D>>>
+    where
+        T: ReadTxn,
+        F: Fn(YChange) -> D,
+        L: Fn(usize) -> usize,
+    {
+        let mut asm = DiffAssembler::new(compute_ychange);
+        asm.limit = Some(&limit);
+        asm.process(self.as_ref().start, None, None, None, None);
+        (!asm.is_over).then(|| asm.finish())
+    }
+
+    /// The ids of what is at `offsets`, which are in ascending order and count as an index of this
+    /// text does. `None` for one at the end or past it. It takes one look at the text for all of
+    /// them.
+    fn ids_at<T: ReadTxn>(&self, txn: &T, offsets: &[u32]) -> Vec<Option<ID>> {
+        let encoding = txn.store().offset_kind;
+        let mut ids = Vec::with_capacity(offsets.len());
+        let mut start = 0;
+        let mut next = self.as_ref().start;
+        while let Some(item) = next.as_deref().filter(|_| ids.len() < offsets.len()) {
+            if !item.is_deleted() && item.is_countable() {
+                let end = start + item.content_len(encoding);
+                for &offset in offsets[ids.len()..].iter().take_while(|&&at| at < end) {
+                    let rel = offset.saturating_sub(start);
+                    let rel = match &item.content {
+                        ItemContent::String(text) => text.block_offset(rel, encoding),
+                        _ => rel,
+                    };
+                    ids.push(Some(ID::new(item.id.client, item.id.clock + rel)));
+                }
+                start = end;
+            }
+            next = item.right;
+        }
+        ids.resize(offsets.len(), None);
+        ids
+    }
+
     /// Returns the Delta representation of this YText type.
     fn diff_range<D, F>(
         &self,
@@ -516,7 +562,7 @@ where
     }
 }
 
-struct DiffAssembler<D, F>
+struct DiffAssembler<'a, D, F>
 where
     F: Fn(YChange) -> D,
 {
@@ -525,9 +571,13 @@ where
     curr_attrs: Attrs,
     curr_ychange: Option<YChange>,
     compute_ychange: F,
+    /// How many attributes the chunks may have together, by how many chunks there are.
+    limit: Option<&'a dyn Fn(usize) -> usize>,
+    attributes: usize,
+    is_over: bool,
 }
 
-impl<T, F> DiffAssembler<T, F>
+impl<'a, T, F> DiffAssembler<'a, T, F>
 where
     F: Fn(YChange) -> T,
 {
@@ -538,6 +588,9 @@ where
             curr_attrs: HashMap::new(),
             curr_ychange: None,
             compute_ychange,
+            limit: None,
+            attributes: 0,
+            is_over: false,
         }
     }
     fn pack_str(&mut self) {
@@ -560,7 +613,10 @@ where
     }
 
     fn attrs_boxed(&mut self) -> Option<Box<Attrs>> {
-        if self.curr_attrs.is_empty() {
+        self.attributes += self.curr_attrs.len();
+        let limit = self.limit.map(|limit| limit(self.ops.len() + 1));
+        self.is_over |= limit.is_some_and(|limit| self.attributes > limit);
+        if self.curr_attrs.is_empty() || self.is_over {
             None
         } else {
             Some(Box::new(self.curr_attrs.clone()))
@@ -593,7 +649,7 @@ where
         };
 
         let mut start_offset: i32 = if start.is_none() { 0 } else { -1 };
-        'LOOP: while let Some(item) = n.as_deref() {
+        'LOOP: while let Some(item) = n.as_deref().filter(|_| !self.is_over) {
             if let Some(start) = start {
                 if start_offset < 0 && item.contains(start) {
                     if start_assoc == Assoc::After {
@@ -1235,11 +1291,21 @@ impl TextEvent {
     pub fn delta(&self, txn: &TransactionMut) -> &[Delta] {
         let delta = unsafe { self.delta.get().as_mut().unwrap() };
         delta
-            .get_or_insert_with(|| Self::get_delta(self.target.0, txn))
+            .get_or_insert_with(|| Self::get_delta(self.target.0, txn, true))
             .as_slice()
     }
 
-    pub(crate) fn get_delta(target: BranchPtr, txn: &TransactionMut) -> Vec<Delta> {
+    /// The changes [TextEvent::delta] gives, for a caller who only needs to know which of them have
+    /// attributes: theirs are left empty.
+    pub fn delta_without_attributes(&self, txn: &TransactionMut) -> Vec<Delta> {
+        Self::get_delta(self.target.0, txn, false)
+    }
+
+    pub(crate) fn get_delta(
+        target: BranchPtr,
+        txn: &TransactionMut,
+        with_attributes: bool,
+    ) -> Vec<Delta> {
         #[derive(Debug, Clone, Copy, Eq, PartialEq)]
         enum Action {
             Insert,
@@ -1257,9 +1323,18 @@ impl TextEvent {
             attrs: Attrs,
             current_attrs: Attrs,
             delta: Vec<Delta>,
+            with_attributes: bool,
         }
 
         impl DeltaAssembler {
+            fn boxed(&self, attrs: &Attrs) -> Option<Box<Attrs>> {
+                match (attrs.is_empty(), self.with_attributes) {
+                    (true, _) => None,
+                    (false, true) => Some(Box::new(attrs.clone())),
+                    (false, false) => Some(Box::default()),
+                }
+            }
+
             fn add_op(&mut self) {
                 match self.action.take() {
                     None => {}
@@ -1275,21 +1350,13 @@ impl TextEvent {
                             let value = self.insert_string.take().unwrap();
                             Any::from(value).into()
                         };
-                        let attrs = if self.current_attrs.is_empty() {
-                            None
-                        } else {
-                            Some(Box::new(self.current_attrs.clone()))
-                        };
+                        let attrs = self.boxed(&self.current_attrs);
                         self.delta.push(Delta::Inserted(value, attrs))
                     }
                     Some(Action::Retain) => {
                         let len = self.retain;
                         self.retain = 0;
-                        let attrs = if self.attrs.is_empty() {
-                            None
-                        } else {
-                            Some(Box::new(self.attrs.clone()))
-                        };
+                        let attrs = self.boxed(&self.attrs);
                         self.delta.push(Delta::Retain(len, attrs));
                     }
                 }
@@ -1313,7 +1380,10 @@ impl TextEvent {
 
         let encoding = txn.store().offset_kind;
         let mut old_attrs = HashMap::new();
-        let mut asm = DeltaAssembler::default();
+        let mut asm = DeltaAssembler {
+            with_attributes,
+            ..DeltaAssembler::default()
+        };
         let mut current = target.start;
 
         while let Some(item) = current.as_deref() {

@@ -44,6 +44,10 @@ pub enum MalformedKind {
     /// An [`Any`](crate::Any) value whose arrays and maps nest more than
     /// [`MAX_NESTING_DEPTH`](crate::any::MAX_NESTING_DEPTH) deep.
     NestingTooDeep,
+    /// A client id of more than 53 bits, or a clock past the last one there is.
+    OutOfRange,
+    /// Blocks of one client that do not follow each other.
+    Discontinuous,
 }
 
 impl Display for MalformedKind {
@@ -56,6 +60,10 @@ impl Display for MalformedKind {
                 "value nested more than {} arrays or maps deep",
                 crate::any::MAX_NESTING_DEPTH
             ),
+            MalformedKind::OutOfRange => write!(f, "client id or clock out of range"),
+            MalformedKind::Discontinuous => {
+                write!(f, "blocks of a client do not follow each other")
+            }
         }
     }
 }
@@ -88,7 +96,7 @@ where
 impl<'a> Read for Cursor<'a> {
     /// Take a slice of the next `len` bytes and advance the position by `len`.
     fn read_exact(&mut self, len: usize) -> Result<&[u8], Error> {
-        if self.next + len > self.buf.len() {
+        if len > self.buf.len() - self.next {
             Err(Error::EndOfBuffer(len))
         } else {
             let slice = &self.buf[self.next..(self.next + len)];
@@ -107,6 +115,10 @@ impl<'a> Read for Cursor<'a> {
         }
     }
 }
+
+/// How many elements are reserved at once on the word of an encoded length, which is read
+/// before the elements are.
+pub(crate) const MAX_RESERVED: usize = 1024;
 
 pub trait Read: Sized {
     fn read_exact(&mut self, len: usize) -> Result<&[u8], Error>;

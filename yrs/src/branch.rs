@@ -189,6 +189,9 @@ pub struct Branch {
 
     pub(crate) has_formatting: bool,
 
+    /// How many types this one is nested in: 0 for a root-level type.
+    pub(crate) depth: u32,
+
     pub(crate) observers: Observer<ObserveFn>,
 
     pub(crate) deep_observers: Observer<DeepObserveFn>,
@@ -232,6 +235,7 @@ impl Branch {
             observers: Observer::default(),
             deep_observers: Observer::default(),
             has_formatting: false,
+            depth: 0,
         })
     }
 
@@ -240,6 +244,12 @@ impl Branch {
             Some(ptr) => ptr.is_deleted(),
             None => false,
         }
+    }
+
+    /// Whether an item integrated into this type is deleted at once: the type is deleted, or is
+    /// nested as deep as [Options::max_nesting](crate::Options::max_nesting) allows.
+    pub(crate) fn drops_content(&self, max_nesting: Option<u32>) -> bool {
+        self.is_deleted() || max_nesting.is_some_and(|max| self.depth >= max)
     }
 
     pub fn id(&self) -> BranchID {

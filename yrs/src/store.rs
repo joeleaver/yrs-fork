@@ -31,6 +31,8 @@ pub struct Store {
     pub(crate) offset_kind: OffsetKind,
     pub(crate) skip_gc: bool,
     pub(crate) cleanup_formatting: bool,
+    /// See [Options::max_nesting].
+    pub(crate) max_nesting: Option<u32>,
 
     /// Root types (a.k.a. top-level types). These types are defined by users at the document level,
     /// they have their own unique names and represent core shared types that expose operations
@@ -71,6 +73,7 @@ impl Store {
             offset_kind: options.offset_kind,
             skip_gc: options.skip_gc,
             cleanup_formatting: options.cleanup_formatting,
+            max_nesting: options.max_nesting,
             types: HashMap::default(),
             blocks: BlockStore::default(),
             subdocs: HashMap::default(),
@@ -494,6 +497,14 @@ impl DocStore {
                 options
             })
             .should_load
+    }
+
+    pub(crate) fn set_client_id(&self, client_id: ClientID) {
+        self.0.options.rcu(|options| {
+            let mut options = options.deref().clone();
+            options.client_id = client_id;
+            options
+        });
     }
 
     pub(crate) fn set_subdoc_data(&self, client_id: ClientID, collection_id: Option<Arc<str>>) {

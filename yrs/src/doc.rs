@@ -519,6 +519,16 @@ pub struct Options {
     ///
     /// This flag orders cleanup of dangling formatting attributes.
     pub cleanup_formatting: bool,
+
+    /// How many types may be nested in each other below a root-level one. What a type nested that
+    /// deep would hold is deleted as it is integrated, as if the type itself were deleted, so
+    /// that nothing in the document, deleted or not, is nested deeper. Every replica of a
+    /// document should use the same value.
+    ///
+    /// It is a property of this replica, and not encoded with the options of a subdocument.
+    ///
+    /// Default value: `None`, no limit.
+    pub max_nesting: Option<u32>,
 }
 
 impl Options {
@@ -532,6 +542,7 @@ impl Options {
             auto_load: false,
             should_load: true,
             cleanup_formatting: true,
+            max_nesting: None,
         }
     }
 
@@ -545,6 +556,7 @@ impl Options {
             auto_load: false,
             should_load: true,
             cleanup_formatting: false,
+            max_nesting: None,
         }
     }
 
@@ -2046,7 +2058,7 @@ mod test {
                 0xe9, 0xad, 0x87, 0xd9, 0x12, 0x00, 0x00, 0x01, 0x01, 0xff, 0xed, 0xf6,
             ]),
             Err(crate::encoding::read::Error::Malformed(
-                MalformedKind::EmptyBlock
+                MalformedKind::Discontinuous
             ))
         );
 
