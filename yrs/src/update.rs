@@ -3,7 +3,7 @@ use crate::block::{
     HAS_ORIGIN, HAS_PARENT_SUB, HAS_RIGHT_ORIGIN,
 };
 use crate::branch::BranchPtr;
-use crate::encoding::read::{Error, MalformedKind};
+use crate::encoding::read::{Error, MalformedKind, MAX_RESERVED};
 use crate::error::UpdateError;
 use crate::id_set::IdSet;
 use crate::store::Store;
@@ -16,9 +16,12 @@ use crate::{StateVector, ID};
 use smallvec::SmallVec;
 use std::cmp::Ordering;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::BuildHasherDefault;
 use std::sync::Arc;
+
+mod differences;
+pub use differences::Differences;
 
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct BlockSet {
@@ -347,7 +350,7 @@ impl Update {
                     let local_clock = state
                         .entry(id.client)
                         .or_insert_with(|| txn.store.blocks.get_clock(&id.client));
-                    let offset = (*local_clock as i32) - (id.clock as i32);
+                    let gap = id.clock.saturating_sub(*local_clock);
 
                     if let Some(missing) =
                         Self::missing_dependency(&mut stack_head, &mut txn.store)?
@@ -357,15 +360,12 @@ impl Update {
                         continue;
                     } else {
                         // block has no missing dependencies, therefore we can integrate it right away
-                        if offset < 0 {
+                        if gap > 0 {
                             // Block was send out of order (previous blocks from the same client are
                             // missing), however since it has no dependency on them, it's still safe
                             // to integrate. For that we prepend the missing hole with a Skip block.
                             txn.integrate_skip(
-                                BlockRange::new(
-                                    ID::new(id.client, *local_clock),
-                                    offset.abs() as u32,
-                                ),
+                                BlockRange::new(ID::new(id.client, *local_clock), gap),
                                 0,
                             );
                         }
@@ -469,7 +469,12 @@ impl Update {
             // Here since we decode all blocks first, then apply them, we might not find them in
             // the block store during decoding. Therefore, we retroactively reattach it here.
 
-            item.parent = match &item.parent {
+            // An item goes where its left neighbor is, if it has one.
+            let parent = match item.left.map(|left| left.parent.clone()) {
+                Some(TypePtr::Branch(_)) => &TypePtr::Unknown,
+                _ => &item.parent,
+            };
+            item.parent = match parent {
                 TypePtr::Branch(branch_ptr) => TypePtr::Branch(*branch_ptr),
                 TypePtr::Unknown => match (item.left, item.right) {
                     (Some(left), _) if left.parent != TypePtr::Unknown => {
@@ -846,7 +851,7 @@ impl Decode for Update {
         // read blocks
         let clients_len: u32 = decoder.read_var()?;
         let mut clients = HashMap::with_hasher(BuildHasherDefault::default());
-        clients.try_reserve(clients_len as usize)?;
+        clients.try_reserve((clients_len as usize).min(MAX_RESERVED))?;
 
         let mut blocks = BlockSet { clients };
         for _ in 0..clients_len {
@@ -858,16 +863,21 @@ impl Decode for Update {
                 .clients
                 .entry(client)
                 .or_insert_with(|| VecDeque::new());
-            // Attempt to pre-allocate memory for the blocks. If the capacity overflows and
-            // allocation fails, return an error.
-            blocks.try_reserve(blocks_len)?;
+            if blocks.back().is_some_and(|last| last.next_clock() != clock) {
+                return Err(Error::Malformed(MalformedKind::Discontinuous));
+            }
+            // Attempt to pre-allocate memory for the blocks. If the allocation fails, return an
+            // error.
+            blocks.try_reserve(blocks_len.min(MAX_RESERVED))?;
 
             for _ in 0..blocks_len {
                 let id = ID::new(client, clock);
                 if let Some(block) = Self::decode_block(id, decoder)? {
                     // due to bug in the past it was possible for empty bugs to be generated
                     // even though they had no effect on the document store
-                    clock += block.len();
+                    clock = clock
+                        .checked_add(block.len())
+                        .ok_or(Error::Malformed(MalformedKind::OutOfRange))?;
                     blocks.push_back(block);
                 }
             }
@@ -881,6 +891,8 @@ impl Decode for Update {
 struct BlockPicker<'a> {
     store: &'a mut BlockSet,
     stack: Vec<Block>,
+    /// The clients that have a block in `stack`. None has two.
+    waiting: HashSet<ClientID, BuildHasherDefault<ClientHasher>>,
     /// Order in which clients in `store` should be accessed. Ordered by ClientID asc, works as stack.
     clients: SmallVec<[ClientID; 2]>,
     /// State vector for retrieving clock data about missing updates.
@@ -898,12 +910,14 @@ impl<'a> BlockPicker<'a> {
             clients,
             missing: StateVector::default(),
             stack: vec![],
+            waiting: HashSet::default(),
             unapplicable: BlockSet::default(),
         }
     }
 
     fn next(&mut self) -> Option<Block> {
         if let Some(block) = self.stack.pop() {
+            self.waiting.remove(block.client());
             return Some(block);
         }
         // higher client ids first; an exhausted or removed client is dropped from the order
@@ -928,9 +942,9 @@ impl<'a> BlockPicker<'a> {
         missing: &ClientID,
         missing_clock: impl Fn(&ClientID) -> u32,
     ) -> Option<Block> {
+        self.waiting.insert(*stack_head.client());
         self.stack.push(stack_head);
-        let on_stack = self.stack.iter().any(|s| s.client() == missing);
-        let next = if on_stack {
+        let next = if self.waiting.contains(missing) {
             None
         } else {
             self.store
@@ -943,6 +957,7 @@ impl<'a> BlockPicker<'a> {
         }
         // This update message causally depends on another update message that doesn't exist yet
         self.missing.set_min(*missing, missing_clock(missing));
+        self.waiting.clear();
         for item in self.stack.drain(..) {
             // the rest of this client's blocks can't be applied either; removing the client from
             // `store` tells the caller that nothing of it was integrated

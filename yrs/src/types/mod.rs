@@ -803,7 +803,7 @@ pub(crate) fn event_keys(
                             }
                         }
                     } else {
-                        let new_value = item.content.get_last().unwrap();
+                        let new_value = item.content.get_last().unwrap_or_default();
                         if let Some(prev) = prev.as_deref() {
                             if txn.has_deleted(&prev.id) {
                                 let old_value = prev.content.get_last().unwrap_or_default();
@@ -900,11 +900,8 @@ pub struct Events<'a>(Vec<&'a Event>);
 impl<'a> Events<'a> {
     pub(crate) fn new(events: &Vec<&'a Event>) -> Self {
         let mut events = events.clone();
-        events.sort_by(|&a, &b| {
-            let path1 = a.path();
-            let path2 = b.path();
-            path1.len().cmp(&path2.len())
-        });
+        // All have the same current target, so the deeper a type is, the longer is its path.
+        events.sort_by_key(|event| event.depth());
         Events(events)
     }
 
@@ -1017,6 +1014,24 @@ impl Event {
             #[cfg(feature = "weak")]
             Event::Weak(e) => e.current_target = target,
         }
+    }
+
+    /// How deep the type which triggered this event is nested.
+    fn depth(&self) -> u32 {
+        let target: &Branch = match self {
+            Event::Text(e) => e.target().as_ref(),
+            Event::Array(e) => e.target().as_ref(),
+            Event::Map(e) => e.target().as_ref(),
+            Event::XmlText(e) => e.target().as_ref(),
+            Event::XmlFragment(e) => match e.target() {
+                XmlOut::Element(n) => n.as_ref(),
+                XmlOut::Fragment(n) => n.as_ref(),
+                XmlOut::Text(n) => n.as_ref(),
+            },
+            #[cfg(feature = "weak")]
+            Event::Weak(e) => e.as_target::<Branch>().depth,
+        };
+        target.depth
     }
 
     /// Returns a path from root type to a shared type which triggered current [Event]. This path

@@ -41,7 +41,7 @@ impl GCCollector {
                             let mut block = unsafe { blocks.get(i).unwrap_unchecked() };
                             let block = block.as_mut();
                             let len = block.len();
-                            start += len;
+                            start = start.saturating_add(len);
                             if start > delete_item.end {
                                 break;
                             } else {
@@ -85,6 +85,7 @@ impl GCCollector {
 
     /// Garbage collects all items marked for GC.
     fn collect_marked(self, txn: &mut TransactionMut) {
+        txn.conflicts.clear(&mut txn.store.blocks);
         for (client_id, clocks) in self.marked.into_iter() {
             let client = txn.store.blocks.get_client_blocks_mut(client_id);
             for clock in clocks {

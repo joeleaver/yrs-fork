@@ -1,4 +1,5 @@
-use crate::block::{Block, BlockRange, Item, ItemContent, ItemPosition, ItemPtr, Prelim, ID};
+use crate::block::conflict::Conflicts;
+use crate::block::{BlockRange, ClientID, Item, ItemContent, ItemPosition, ItemPtr, Prelim, ID};
 use crate::branch::{Branch, BranchPtr};
 use crate::doc::DocAddr;
 use crate::error::{Error, UpdateError};
@@ -303,13 +304,14 @@ pub trait ReadTxn: Sized {
     /// one. What an update says of an item that has a neighbour does not tell.
     fn map_value(&self, id: &ID) -> Option<MapValue> {
         let item = self.store().blocks.get_item(id)?;
-        let map = item.parent.as_branch()?.item;
+        let parent = item.parent.as_branch()?;
+        let map = parent.item;
         Some(MapValue {
             key: item.parent_sub.clone()?,
             map_key: map.and_then(|map| map.parent_sub.clone()),
             is_last: item.right.is_none(),
             is_deleted: item.is_deleted(),
-            in_deleted: map.is_some_and(|map| map.is_deleted()),
+            in_deleted: parent.drops_content(self.store().max_nesting),
         })
     }
 
@@ -317,16 +319,25 @@ pub trait ReadTxn: Sized {
     /// of all of `ids`, would leave a character `text` that they format without the attribute.
     fn live_formats(&self, ids: &IdSet, key: &str, text: char) -> Vec<LiveFormat> {
         let mut formats = Vec::new();
+        let mut before = FormatsBefore::new(key, ids);
         for_each_live_item(self.store(), ids, |item| {
-            formats.extend(LiveFormat::new(item, ids, key, text))
+            formats.extend(LiveFormat::new(item, &mut before, text))
         });
         formats
     }
 
     /// Returns the value of the formatting attribute `key` the item `id` of a text has.
     fn format_at(&self, id: &ID, key: &str) -> Option<Any> {
-        let item = self.store().blocks.get_item(id)?;
-        format_before(item.left, key, &IdSet::new())
+        self.formats_at(std::slice::from_ref(id), key).pop()?
+    }
+
+    /// Returns the value of the formatting attribute `key` that each of the items `ids` of texts
+    /// has. It looks once at what several of them have before them.
+    fn formats_at(&self, ids: &[ID], key: &str) -> Vec<Option<Any>> {
+        let without = IdSet::new();
+        let mut before = FormatsBefore::new(key, &without);
+        let value = |id| before.value(self.store().blocks.get_item(id)?.left);
+        ids.iter().map(value).collect()
     }
 }
 
@@ -350,17 +361,46 @@ fn for_each_live_item(store: &Store, ids: &IdSet, mut f: impl FnMut(&Item)) {
     }
 }
 
-/// The value of the formatting attribute `key` after `item`, without the markers in `without`.
-fn format_before(mut item: Option<ItemPtr>, key: &str, without: &IdSet) -> Option<Any> {
-    while let Some(current) = item {
-        if let ItemContent::Format(k, value) = &current.content {
-            if &**k == key && !current.is_deleted() && !without.contains(&current.id) {
-                return Some(Any::clone(value)).filter(|value| *value != Any::Null);
-            }
+/// The values the formatting attribute `key` has after items, without the markers in `without`.
+struct FormatsBefore<'a> {
+    key: &'a str,
+    without: &'a IdSet,
+    /// The answers so far.
+    known: HashMap<ID, Option<Any>>,
+}
+
+impl<'a> FormatsBefore<'a> {
+    fn new(key: &'a str, without: &'a IdSet) -> Self {
+        let known = HashMap::new();
+        FormatsBefore {
+            key,
+            without,
+            known,
         }
-        item = current.left;
     }
-    None
+
+    fn value(&mut self, mut item: Option<ItemPtr>) -> Option<Any> {
+        let mut passed = Vec::new();
+        let value = loop {
+            let Some(current) = item else {
+                break None;
+            };
+            if let Some(value) = self.known.get(&current.id) {
+                break value.clone();
+            }
+            passed.push(current.id);
+            if let ItemContent::Format(k, value) = &current.content {
+                if &**k == self.key && !current.is_deleted() && !self.without.contains(&current.id)
+                {
+                    break Some(Any::clone(value)).filter(|value| *value != Any::Null);
+                }
+            }
+            item = current.left;
+        };
+        self.known
+            .extend(passed.into_iter().map(|id| (id, value.clone())));
+        value
+    }
 }
 
 /// A formatting marker which characters depend on. See [ReadTxn::live_formats].
@@ -373,7 +413,8 @@ pub struct LiveFormat {
 }
 
 impl LiveFormat {
-    fn new(marker: &Item, ids: &IdSet, key: &str, text: char) -> Option<Self> {
+    fn new(marker: &Item, before: &mut FormatsBefore, text: char) -> Option<Self> {
+        let (ids, key) = (before.without, before.key);
         let is_marker = |item: &Item| match &item.content {
             ItemContent::Format(k, value) if &**k == key => Some(**value != Any::Null),
             _ => None,
@@ -405,7 +446,7 @@ impl LiveFormat {
             }
             next = item.right;
         }
-        if chars.is_empty() || format_before(marker.left, key, ids).is_some() {
+        if chars.is_empty() || before.value(marker.left).is_some() {
             return None;
         }
         Some(LiveFormat {
@@ -670,6 +711,8 @@ pub struct TransactionMut<'doc> {
     pub(crate) changed_parent_types: Vec<BranchPtr>,
     pub(crate) subdocs: Option<Box<Subdocs>>,
     pub(crate) origin: Option<Origin>,
+    /// What was found out about the lists that items were put in.
+    pub(crate) conflicts: Conflicts,
     doc: Doc,
     local: bool,
     committed: bool,
@@ -719,6 +762,7 @@ impl<'doc> TransactionMut<'doc> {
             changed: HashMap::default(),
             changed_parent_types: Vec::default(),
             subdocs: None,
+            conflicts: Conflicts::default(),
             local: true,
             committed: false,
             needs_cleanup: false,
@@ -732,6 +776,16 @@ impl<'doc> TransactionMut<'doc> {
 
     pub fn doc(&self) -> &Doc {
         &self.doc
+    }
+
+    /// Makes `client_id` the one this document writes under, from its next change on. What it
+    /// wrote before stays as it is.
+    ///
+    /// It has to be one that nobody else writes under, and that this document has no blocks of
+    /// which others may continue: a random one ([ClientID::random]) is.
+    pub fn set_client_id(&mut self, client_id: ClientID) {
+        self.store.client_id = client_id;
+        self.doc.store().set_client_id(client_id);
     }
 
     pub fn events(&self) -> Option<&StoreEvents> {
@@ -1026,6 +1080,14 @@ impl<'doc> TransactionMut<'doc> {
 
                     for ptr in branch_ptr.map.values() {
                         pending.push(ptr.clone());
+                        // An entry's earlier values go with the last one.
+                        let mut earlier = ptr.left;
+                        while let Some(item) = earlier {
+                            if !item.is_deleted() {
+                                pending.push(item);
+                            }
+                            earlier = item.left;
+                        }
                     }
                     // The first child is popped first.
                     pending[children_from..].reverse();
@@ -1311,6 +1373,8 @@ impl<'doc> TransactionMut<'doc> {
             self.store.events = Some(events);
         }
 
+        self.conflicts.clear(&mut self.store.blocks);
+
         // 5. try GC delete set
         if !self.store.skip_gc {
             GCCollector::collect(self);
@@ -1323,25 +1387,19 @@ impl<'doc> TransactionMut<'doc> {
         for (client, ids) in self.insert_set.iter() {
             if let Some(first_clock) = ids.clock_start() {
                 let blocks = unsafe { self.store.blocks.get_client_mut(client).unwrap_unchecked() };
-                // we iterate from right to left so we can safely remove entries
                 let first_change_pos = blocks.find_index(first_clock).unwrap_or_default().max(1);
-                let mut i = blocks.len() - 1;
-                while i >= first_change_pos {
-                    i = i.saturating_sub(1 + blocks.squash_left(i));
-                }
+                blocks.squash_from(first_change_pos);
             }
         }
 
         // 8. get merge_structs and try to merge to left
+        let mut merge_blocks: HashMap<ClientID, Vec<u32>> = HashMap::new();
         for id in self.merge_blocks.iter() {
-            if let Some(blocks) = self.store.blocks.get_client_mut(&id.client) {
-                if let Some(replaced_pos) = blocks.find_index(id.clock) {
-                    if replaced_pos + 1 < blocks.len() {
-                        blocks.squash_left(replaced_pos + 1);
-                    } else if replaced_pos > 0 {
-                        blocks.squash_left(replaced_pos);
-                    }
-                }
+            merge_blocks.entry(id.client).or_default().push(id.clock);
+        }
+        for (client, clocks) in merge_blocks {
+            if let Some(blocks) = self.store.blocks.get_client_mut(&client) {
+                blocks.squash_after(&clocks);
             }
         }
 

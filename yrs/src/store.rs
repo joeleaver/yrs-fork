@@ -31,6 +31,8 @@ pub struct Store {
     pub(crate) offset_kind: OffsetKind,
     pub(crate) skip_gc: bool,
     pub(crate) cleanup_formatting: bool,
+    /// See [Options::max_nesting].
+    pub(crate) max_nesting: Option<u32>,
 
     /// Root types (a.k.a. top-level types). These types are defined by users at the document level,
     /// they have their own unique names and represent core shared types that expose operations
@@ -71,6 +73,7 @@ impl Store {
             offset_kind: options.offset_kind,
             skip_gc: options.skip_gc,
             cleanup_formatting: options.cleanup_formatting,
+            max_nesting: options.max_nesting,
             types: HashMap::default(),
             blocks: BlockStore::default(),
             subdocs: HashMap::default(),
@@ -309,10 +312,12 @@ impl Store {
         }
 
         let mut index = None;
+        let mut splits = [None, None];
         let mut ptr = if slice.adjacent_left() {
             slice.ptr
         } else {
             let mut i = blocks.find_index(id.clock).unwrap();
+            let left = slice.ptr;
             if let Some(new) = slice.ptr.splice(slice.start, OffsetKind::Utf16) {
                 if let Some(source) = links.clone() {
                     let dest = self
@@ -321,6 +326,7 @@ impl Store {
                         .or_default();
                     dest.extend(source);
                 }
+                splits[0] = Some((left, ItemPtr::from(new.as_ref())));
                 blocks.insert(i + 1, Block::Item(new));
                 i += 1;
                 //todo: txn merge blocks insert?
@@ -347,8 +353,12 @@ impl Store {
                     .or_default();
                 dest.extend(source);
             }
+            splits[1] = Some((ptr, ItemPtr::from(new.as_ref())));
             blocks.insert(i + 1, Block::Item(new));
             //todo: txn merge blocks insert?
+        }
+        for (left, right) in splits.iter().flatten() {
+            self.blocks.note_split(*left, *right);
         }
 
         ptr
@@ -494,6 +504,14 @@ impl DocStore {
                 options
             })
             .should_load
+    }
+
+    pub(crate) fn set_client_id(&self, client_id: ClientID) {
+        self.0.options.rcu(|options| {
+            let mut options = options.deref().clone();
+            options.client_id = client_id;
+            options
+        });
     }
 
     pub(crate) fn set_subdoc_data(&self, client_id: ClientID, collection_id: Option<Arc<str>>) {

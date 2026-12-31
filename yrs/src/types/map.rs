@@ -413,11 +413,11 @@ where
     type Item = (&'a str, Out);
 
     fn next(&mut self) -> Option<Self::Item> {
-        let (key, item) = self.0.next()?;
-        if let Some(content) = item.content.get_last() {
-            Some((key, content))
-        } else {
-            self.next()
+        loop {
+            let (key, item) = self.0.next()?;
+            if let Some(content) = item.content.get_last() {
+                return Some((key, content));
+            }
         }
     }
 }
@@ -438,11 +438,11 @@ impl<'a, T: ReadTxn> Iterator for MapIntoIter<'a, T> {
     type Item = (Arc<str>, Out);
 
     fn next(&mut self) -> Option<Self::Item> {
-        let (key, item) = self.entries.next()?;
-        if let Some(content) = item.content.get_last() {
-            Some((key, content))
-        } else {
-            self.next()
+        loop {
+            let (key, item) = self.entries.next()?;
+            if let Some(content) = item.content.get_last() {
+                return Some((key, content));
+            }
         }
     }
 }
@@ -498,13 +498,12 @@ where
     type Item = Vec<Out>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let (_, item) = self.0.next()?;
-        let len = item.len() as usize;
-        let mut values = vec![Out::default(); len];
-        if item.content.read(0, &mut values) == len {
-            Some(values)
-        } else {
-            panic!("Defect: iterator didn't read all elements")
+        loop {
+            let (_, item) = self.0.next()?;
+            // an entry without a value, such as a formatting marker, is passed over
+            if item.is_countable() {
+                return Some(item.content.get_content());
+            }
         }
     }
 }
